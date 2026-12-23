@@ -1,0 +1,19 @@
+[package]
+name = "zohara-calendar-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Events, repeats, time zones and .ics files for Zohara Calendar"
+license-file = "../../LICENSE"
+publish = false
+
+[dependencies]
+icu_calendar = "2"
+jiff = "1"
+
+[dev-dependencies]
+proptest = "1"
+rrule = "0.14"
+
+[lints]
+workspace = true
