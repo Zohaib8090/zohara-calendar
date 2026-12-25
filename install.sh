@@ -92,14 +92,15 @@ install_it() {
     tar -xzf "$WORK/$FILE" -C "$WORK"
     local new="$WORK/zohara-calendar"
     # Before anything is replaced: do they start on this computer at all?
-    "$new/bin/zohara-calendar-service" --version >/dev/null 2>"$WORK/why" &&
-        "$new/bin/zohara-calendar-app" --version >/dev/null 2>"$WORK/why" ||
-        stop "This build does not start on this computer, so nothing was installed: $(head -n 2 "$WORK/why")"
+    local program
+    for program in zohara-calendar zohara-calendar-app zohara-calendar-service; do
+        "$new/bin/$program" --version >/dev/null 2>"$WORK/why" ||
+            stop "This build does not start on this computer, so nothing was installed: $(head -n 2 "$WORK/why")"
+    done
 
     stop_programs
     mkdir -p "$PROGRAMS" "$COMMANDS" "$UNITS" "$DATA/applications" "$DATA/dbus-1/services" \
         "$DATA/icons/hicolor/scalable/apps"
-    local program
     for program in zohara-calendar zohara-calendar-app zohara-calendar-service; do
         install -m 755 "$new/bin/$program" "$PROGRAMS/$program"
     done

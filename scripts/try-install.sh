@@ -20,7 +20,8 @@ check test "$(stat -c %a ~/.local/share/zohara/calendar/calendar.db)" = 600
 
 # From the start menu: the command that the menu entry has.
 command -v desktop-file-validate >/dev/null && desktop-file-validate ~/.local/share/applications/os.zohara.Calendar.desktop
-$(sed -n 's/^Exec=\(.*\) %U$/\1/p' ~/.local/share/applications/os.zohara.Calendar.desktop) 2>"$shots/app.log" &
+menu="$(sed -n 's/^Exec=\(.*\) %U$/\1/p' ~/.local/share/applications/os.zohara.Calendar.desktop)"
+"$menu" 2>"$shots/app.log" &
 wait_for window
 sleep 2
 import -window root "$shots/month.png"
