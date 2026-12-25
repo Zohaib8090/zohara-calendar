@@ -667,11 +667,23 @@ pub async fn remind(bus: Connection, shared: Arc<Shared>) -> zbus::Result<()> {
                 }
                 Some(gone) = closed.next() => {
                     let gone = gone.args()?;
-                    // Pressing a button closes it too, and may be said second.
                     // Only the person closing it (2) means that it is done.
-                    if gone.reason == 2 && let Some((event, occurrence)) = open.remove(&gone.id) {
+                    if gone.reason != 2 || !open.contains_key(&gone.id) {
+                        continue;
+                    }
+                    // Pressing a button closes it too, and some desktops say
+                    // that first. Give the button a moment to be heard.
+                    let pressed = tokio::time::timeout(Duration::from_millis(500), answers.next()).await;
+                    if let Ok(Some(answer)) = pressed {
+                        let answer = answer.args()?;
+                        if let Some((event, occurrence)) = open.remove(&answer.id) {
+                            answered(&bus, &shared, &answer.action_key, &event, &occurrence).await;
+                        }
+                    }
+                    if let Some((event, occurrence)) = open.remove(&gone.id) {
                         tell_readers(&shared, &bus, "ReminderDismissed", &event, &occurrence).await;
                     }
+                    break;
                 }
             }
         }
