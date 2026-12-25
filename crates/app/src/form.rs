@@ -72,7 +72,8 @@ impl Draft {
             status: Some(event.status.clone()),
             busy: Some(event.busy),
             private: Some(event.private),
-            calendar: Some(event.calendar.clone()),
+            // A copy of a holiday is an ordinary event.
+            calendar: Some(if event.read_only { String::new() } else { event.calendar.clone() }),
             tags: Some(event.tags.clone()),
             color: None,
             start: None,
@@ -528,8 +529,8 @@ pub fn open(w: &Rc<Window>, draft: Draft) {
         move |day| repeat.moved(day)
     ));
 
-    let ids: Vec<String> = w.calendars.borrow().iter().map(|c| c.id.clone()).collect();
-    let calendars = w.calendars.borrow().clone();
+    let calendars = w.own_calendars();
+    let ids: Vec<String> = calendars.iter().map(|c| c.id.clone()).collect();
     let names: Vec<&str> = calendars.iter().map(|c| c.name.as_str()).collect();
     let wanted = draft.fields.calendar.clone().unwrap_or_default();
     let at = calendars.iter().position(|c| if wanted.is_empty() { c.default } else { c.id == wanted });

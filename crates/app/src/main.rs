@@ -51,6 +51,11 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_startup(|app| {
         zohara_ui::apply();
+        // Whatever the desktop's own setting leaves out, as Zohara's other
+        // apps do.
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_decoration_layout(Some(":minimize,maximize,close"));
+        }
         let style = gtk::CssProvider::new();
         style.load_from_string(include_str!("app.css"));
         if let Some(display) = gtk::gdk::Display::default() {

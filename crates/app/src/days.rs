@@ -137,7 +137,7 @@ impl Days {
                 let day = shape.day(row, column);
                 self.put_number(w, &shape, (row, column), day, month, now.date());
                 if prefs.hijri && !self.strip {
-                    self.put_hijri(&shape, (row, column), day, prefs.hijri_adjust);
+                    self.put_hijri(&shape, (row, column), day, w.hijri_adjust());
                 }
             }
             let fit = |p: &&model::Piece| (p.column..p.column + p.span).all(|column| p.lane < limits[column]);
@@ -327,7 +327,8 @@ impl Days {
             move |gesture, dx, dy| {
                 let mut drag = days.drag.borrow_mut();
                 let (Some(drag), Some((x, y))) = (drag.as_mut(), gesture.start_point()) else { return };
-                if drag.to.is_none() && dx.hypot(dy) < 6.0 || crate::hours::is_touch(gesture) {
+                let fixed = drag.item.as_ref().is_some_and(|item| item.instance.read_only);
+                if fixed || drag.to.is_none() && dx.hypot(dy) < 6.0 || crate::hours::is_touch(gesture) {
                     return;
                 }
                 gesture.set_state(gtk::EventSequenceState::Claimed);

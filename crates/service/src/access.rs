@@ -2,7 +2,7 @@
 //!
 //! This holds for apps in a sandbox, whose identity cannot be faked. A normal
 //! program runs as the person and could read the file directly, so for those
-//! it is a matter of good manners. `docs/API.md` says so too.
+//! it is a matter of good manners. `apis.md` says so too.
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,9 @@ pub struct Caller {
     pub name: String,
     /// One of the calendar's own programs.
     pub own: bool,
+    /// One of the desktop's own, put in the system's folder by its package
+    /// manager. It may read without asking: the shell shows the calendar.
+    pub system: bool,
 }
 
 /// Finds out who is behind a name on the bus.
@@ -71,7 +74,7 @@ fn from_process(proc: &Path, pid: u32, own_folder: Option<&Path>) -> Option<Call
     match std::fs::read_to_string(process.join("root/.flatpak-info")) {
         Ok(info) => {
             let id = flatpak_id(&info)?;
-            return Some(Caller { app: format!("flatpak:{id}"), name: id, own: false });
+            return Some(Caller { app: format!("flatpak:{id}"), name: id, own: false, system: false });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         // It is hidden from us, so it may well be a sandbox.
@@ -84,7 +87,8 @@ fn from_process(proc: &Path, pid: u32, own_folder: Option<&Path>) -> Option<Call
     let path = Path::new(exe);
     let name = path.file_name()?.to_str()?.to_owned();
     let own = path.parent().is_some_and(|folder| Some(folder) == own_folder) && name.starts_with("zohara-calendar");
-    Some(Caller { app: exe.to_owned(), name, own })
+    let system = !own && path.parent() == Some(Path::new("/usr/bin")) && name.starts_with("zohara-");
+    Some(Caller { app: exe.to_owned(), name, own, system })
 }
 
 fn flatpak_id(info: &str) -> Option<String> {
@@ -129,13 +133,21 @@ mod tests {
         make(3, "/home/x/zohara-calendar", None);
         // A sandbox that dresses up as one of ours is still a sandbox.
         make(4, "/usr/bin/zohara-calendar", Some("[Application]\nname=org.example.App\n[Instance]\nname=x\n"));
+        make(7, "/usr/bin/zohara-shell", None);
+        make(8, "/usr/bin/zohara-shell", Some("[Application]\nname=org.example.App\n"));
         make(5, "/usr/bin/x", Some("[Instance]\nname=org.example.App\n"));
         let who = |pid| from_process(&proc, pid, Some(Path::new("/usr/bin")));
-        assert_eq!(who(1).unwrap(), Caller { app: "/usr/bin/python3".into(), name: "python3".into(), own: false });
+        assert_eq!(
+            who(1).unwrap(),
+            Caller { app: "/usr/bin/python3".into(), name: "python3".into(), own: false, system: false }
+        );
         assert!(who(2).unwrap().own);
-        assert!(!who(3).unwrap().own);
+        assert!(!who(3).unwrap().own && !who(3).unwrap().system);
         let sandbox = who(4).unwrap();
         assert_eq!((sandbox.app.as_str(), sandbox.own), ("flatpak:org.example.App", false));
+        let shell = from_process(&proc, 7, Some(Path::new("/home/x"))).unwrap();
+        assert!(shell.system && !shell.own);
+        assert!(!who(8).unwrap().system);
         assert_eq!(who(5), None);
         assert_eq!(who(6), None);
         std::fs::remove_dir_all(&proc).unwrap();

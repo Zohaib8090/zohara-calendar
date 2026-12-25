@@ -117,7 +117,7 @@ impl Agenda {
         let mut month = day.strftime(form).to_string();
         let prefs = w.prefs.borrow().clone();
         if prefs.hijri
-            && let Some(hijri) = words::hijri(day, prefs.hijri_adjust)
+            && let Some(hijri) = words::hijri(day, w.hijri_adjust())
         {
             month.push_str(&format!("\n{hijri}"));
         }

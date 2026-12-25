@@ -1,10 +1,11 @@
 //! How the calendar looks, how it reminds, and which apps may use it.
 
+use std::future::Future;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib;
-use zohara_calendar_client::{AppAccess, Settings};
+use zohara_calendar_client::{AppAccess, Error, Region, Settings};
 
 use crate::prefs::Prefs;
 use crate::window::Window;
@@ -40,16 +41,7 @@ pub fn open(w: &Rc<Window>) {
 
     let hijri = adw::PreferencesGroup::builder().title("Hijri dates").build();
     let show = adw::SwitchRow::builder().title("Show Hijri dates").active(prefs.hijri).build();
-    let adjust = combo(
-        "Moon sighting",
-        &["2 days earlier", "1 day earlier", "As calculated", "1 day later", "2 days later"],
-        // A month that begins later has a smaller date today.
-        (2 - i32::from(prefs.hijri_adjust.clamp(-2, 2))) as u32,
-    );
-    adjust.set_subtitle("When the month began here");
-    adjust.set_sensitive(prefs.hijri);
     hijri.add(&show);
-    hijri.add(&adjust);
     look.add(&hijri);
 
     let weak = Rc::downgrade(w);
@@ -70,15 +62,9 @@ pub fn open(w: &Rc<Window>) {
     let row = numbers.clone();
     let act = with(Box::new(move |w| change(w, |p| p.week_numbers = row.is_active())));
     numbers.connect_active_notify(move |_| act());
-    let (row, other) = (show.clone(), adjust.clone());
-    let act = with(Box::new(move |w| {
-        other.set_sensitive(row.is_active());
-        change(w, |p| p.hijri = row.is_active());
-    }));
+    let row = show.clone();
+    let act = with(Box::new(move |w| change(w, |p| p.hijri = row.is_active())));
     show.connect_active_notify(move |_| act());
-    let row = adjust.clone();
-    let act = with(Box::new(move |w| change(w, |p| p.hijri_adjust = 2 - row.selected() as i8)));
-    adjust.connect_selected_notify(move |_| act());
 
     let remind = adw::PreferencesGroup::builder().title("Reminders").build();
     let sound = adw::SwitchRow::builder().title("Play a sound").build();
@@ -89,6 +75,8 @@ pub fn open(w: &Rc<Window>) {
     look.add(&remind);
     dialog.add(&look);
 
+    let days = adw::PreferencesPage::builder().title("Holidays").icon_name("x-office-calendar-symbolic").build();
+    dialog.add(&days);
     let apps = adw::PreferencesPage::builder().title("Apps").icon_name("security-medium-symbolic").build();
     dialog.add(&apps);
     dialog.present(Some(&w.window));
@@ -120,11 +108,151 @@ pub fn open(w: &Rc<Window>) {
             }
             Err(error) => w.trouble(&error),
         }
+        if let Err(error) = list_holidays(&w, &days).await {
+            w.trouble(&error);
+        }
         match w.service.manage(|api| async move { api.list_apps().await }).await {
             Ok(found) => list_apps(&w, &apps, found),
             Err(error) => w.trouble(&error),
         }
     });
+}
+
+/// Saves one of the service's settings.
+fn save(w: &Rc<Window>, changes: Settings) -> impl Future<Output = bool> + use<> {
+    let w = w.clone();
+    async move {
+        let done = w.service.manage(|api| async move { api.change_settings(&changes).await }).await;
+        if let Err(error) = &done {
+            w.trouble(error);
+        }
+        done.is_ok()
+    }
+}
+
+const MOONS: [(&str, &str); 6] = [
+    ("", ""),
+    ("-2", "2 days earlier"),
+    ("-1", "1 day earlier"),
+    ("0", "As calculated"),
+    ("1", "1 day later"),
+    ("2", "2 days later"),
+];
+
+/// Whose holidays and which religious days are shown.
+async fn list_holidays(w: &Rc<Window>, page: &adw::PreferencesPage) -> Result<(), Error> {
+    let known = w.service.manage(|api| async move {
+        Ok((api.settings().await?, api.region().await?, api.list_countries().await?, api.list_religions().await?))
+    });
+    let (settings, region, countries, religions) = known.await?;
+
+    let public = adw::PreferencesGroup::builder().title("Public holidays").build();
+    let shown = adw::SwitchRow::builder().title("Show public holidays").build();
+    shown.set_active(settings.holidays.unwrap_or(true));
+    let chosen = settings.country.unwrap_or_default();
+    let mut names = vec!["Find out by itself".to_owned()];
+    names.extend(countries.iter().map(|(_, name)| name.clone()));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let now = countries.iter().position(|(code, _)| *code == chosen).map_or(0, |at| at + 1);
+    let country = combo("Country", &names, now as u32);
+    let words = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
+    country.set_expression(Some(&words));
+    country.set_enable_search(true);
+    let locate = adw::SwitchRow::builder().title("Use my location").build();
+    locate.set_subtitle(
+        "Asks this computer’s location service which country you are in. Without it, the time zone says so",
+    );
+    locate.set_active(settings.use_location.unwrap_or(true));
+    locate.set_sensitive(now == 0);
+    let found = {
+        let country = country.clone();
+        move |region: &Region| {
+            let how = if region.found_by == "location" { "from your location" } else { "from your time zone" };
+            let text = if region.country.is_empty() {
+                "Not found yet. Please choose it".to_owned()
+            } else {
+                format!("{}, {how}", region.name)
+            };
+            country.set_subtitle(if country.selected() == 0 { &text } else { "" });
+        }
+    };
+    found(&region);
+    for row in [shown.upcast_ref::<gtk::Widget>(), country.upcast_ref(), locate.upcast_ref()] {
+        public.add(row);
+    }
+    page.add(&public);
+
+    let own = adw::PreferencesGroup::builder().title("Religious days").build();
+    own.set_description(Some("Each has its own colour. At first you see what is usual in your country."));
+    let mut switches = Vec::new();
+    for religion in religions {
+        let row = adw::SwitchRow::builder().title(&religion.name).active(religion.shown).build();
+        let mark = crate::colors::mark(&religion.color, 16);
+        mark.set_valign(gtk::Align::Center);
+        row.add_prefix(&mark);
+        own.add(&row);
+        switches.push((religion.id, row));
+    }
+    page.add(&own);
+
+    let hijri = adw::PreferencesGroup::builder().title("Islamic months").build();
+    let choices: Vec<&str> =
+        MOONS.iter().map(|(_, words)| if words.is_empty() { "As usual here" } else { *words }).collect();
+    let wanted = settings.moon.unwrap_or_default();
+    let at = MOONS.iter().position(|(days, _)| *days == wanted).unwrap_or(0);
+    let moon = combo("Moon sighting", &choices, at as u32);
+    moon.set_subtitle("When the month began here. Ramadan, Eid and the Hijri dates follow it");
+    hijri.add(&moon);
+    page.add(&hijri);
+
+    let weak = Rc::downgrade(w);
+    shown.connect_active_notify(move |row| {
+        let Some(w) = weak.upgrade() else { return };
+        glib::spawn_future_local(save(&w, Settings { holidays: Some(row.is_active()), ..Settings::default() }));
+    });
+    let weak = Rc::downgrade(w);
+    let look = move |changes: Settings| {
+        let (weak, found) = (weak.clone(), found.clone());
+        glib::spawn_future_local(async move {
+            let Some(w) = weak.upgrade() else { return };
+            if save(&w, changes).await
+                && let Ok(region) = w.service.manage(|api| async move { api.region().await }).await
+            {
+                found(&region);
+            }
+        });
+    };
+    let ask = look.clone();
+    country.connect_selected_notify(glib::clone!(
+        #[weak]
+        locate,
+        move |row| {
+            let at = row.selected() as usize;
+            locate.set_sensitive(at == 0);
+            let code = at.checked_sub(1).and_then(|at| countries.get(at)).map(|(code, _)| code.clone());
+            ask(Settings { country: Some(code.unwrap_or_default()), ..Settings::default() });
+        }
+    ));
+    locate.connect_active_notify(move |row| {
+        look(Settings { use_location: Some(row.is_active()), ..Settings::default() });
+    });
+    let switches = Rc::new(switches);
+    for (_, row) in switches.iter() {
+        let (weak, all) = (Rc::downgrade(w), Rc::downgrade(&switches));
+        row.connect_active_notify(move |_| {
+            let (Some(w), Some(all)) = (weak.upgrade(), all.upgrade()) else { return };
+            let on = all.iter().filter(|(_, row)| row.is_active()).map(|(id, _)| id.clone()).collect();
+            glib::spawn_future_local(save(&w, Settings { religions: Some(on), ..Settings::default() }));
+        });
+    }
+    let weak = Rc::downgrade(w);
+    moon.connect_selected_notify(move |row| {
+        // Holds the switches for as long as the page is there.
+        let _ = &switches;
+        let (Some(w), Some((days, _))) = (weak.upgrade(), MOONS.get(row.selected() as usize)) else { return };
+        glib::spawn_future_local(save(&w, Settings { moon: Some((*days).into()), ..Settings::default() }));
+    });
+    Ok(())
 }
 
 const LEVELS: [(&str, &str); 4] = [

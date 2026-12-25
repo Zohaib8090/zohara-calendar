@@ -75,7 +75,7 @@ pub fn time_box(time: Time, twelve: bool, name: &str) -> gtk::Entry {
 }
 
 pub fn calendar_menu(w: &Rc<Window>, now: &str) -> gtk::DropDown {
-    let calendars = w.calendars.borrow();
+    let calendars = w.own_calendars();
     let names: Vec<&str> = calendars.iter().map(|c| c.name.as_str()).collect();
     let menu = gtk::DropDown::from_strings(&names);
     let at = calendars.iter().position(|c| if now.is_empty() { c.default } else { c.id == now });
@@ -119,7 +119,7 @@ pub fn add(w: &Rc<Window>, board: &Board, rect: Rect, start: Start) {
     }
     page.append(&when);
     let calendar = calendar_menu(w, "");
-    if w.calendars.borrow().len() > 1 {
+    if w.own_calendars().len() > 1 {
         page.append(&calendar);
     }
 
@@ -146,7 +146,7 @@ pub fn add(w: &Rc<Window>, board: &Board, rect: Rect, start: Start) {
                     when.end = when.end.checked_add(1.day()).ok()?;
                 }
             }
-            let calendar = w.calendars.borrow().get(calendar.selected() as usize).map(|c| c.id.clone());
+            let calendar = w.own_calendars().get(calendar.selected() as usize).map(|c| c.id.clone());
             Some((when, title.text().trim().to_owned(), calendar.unwrap_or_default()))
         }
     };
@@ -266,7 +266,7 @@ fn show_details(w: &Rc<Window>, board: &Board, rect: Rect, item: &Item, event: E
             lines.push_str(&format!("\n{} in {}", words::span(&start, &end, twelve), form::zone_name(zone.name())));
         }
         if w.prefs.borrow().hijri
-            && let Some(hijri) = words::hijri(item.first_day(), w.prefs.borrow().hijri_adjust)
+            && let Some(hijri) = words::hijri(item.first_day(), w.hijri_adjust())
         {
             lines.push_str(&format!("\n{hijri}"));
         }
@@ -309,7 +309,7 @@ fn show_details(w: &Rc<Window>, board: &Board, rect: Rect, item: &Item, event: E
     }
     let calendar = w.calendars.borrow().iter().find(|c| c.id == event.calendar).map(|c| c.name.clone());
     let mut about = vec![calendar.unwrap_or_default()];
-    if !event.busy {
+    if !event.busy && !event.read_only {
         about.push("shown as free".into());
     }
     match event.status.as_str() {
@@ -331,6 +331,8 @@ fn show_details(w: &Rc<Window>, board: &Board, rect: Rect, item: &Item, event: E
     foot.append(&delete);
     foot.append(&copy);
     foot.append(&edit);
+    delete.set_visible(!event.read_only);
+    edit.set_visible(!event.read_only);
     page.append(&foot);
 
     let popover = popover(board, rect, &page);
@@ -347,13 +349,18 @@ fn show_details(w: &Rc<Window>, board: &Board, rect: Rect, item: &Item, event: E
             }
         ));
     };
+    let event_is_fixed = event.read_only;
     let one = item.clone();
     act(&delete, Box::new(move |w| w.delete(&one)));
     let one = event.clone();
     act(&copy, Box::new(move |w| form::open(w, Draft::copy(&one))));
     act(&edit, Box::new(move |w| form::open(w, Draft::edit(&event))));
     popover.popup();
-    edit.grab_focus();
+    if event_is_fixed {
+        copy.grab_focus();
+    } else {
+        edit.grab_focus();
+    }
 }
 
 /// Everything on one day.

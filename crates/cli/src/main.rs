@@ -81,6 +81,24 @@ enum Command {
         #[command(subcommand)]
         action: Option<Access>,
     },
+    /// See and change whose holidays are shown
+    Holidays {
+        /// Show the public holidays of the country
+        #[arg(long)]
+        show: Option<bool>,
+        /// A country such as PK, or auto to find it out
+        #[arg(long)]
+        country: Option<String>,
+        /// Whether the location service may be asked for the country
+        #[arg(long)]
+        location: Option<bool>,
+        /// Any of islam, christian, hindu, jewish, buddhist and sikh, with commas, or none
+        #[arg(long)]
+        religions: Option<String>,
+        /// Days that a Hijri month begins after the calculated one: -2 to 2, or auto
+        #[arg(long, allow_hyphen_values = true)]
+        moon: Option<String>,
+    },
     /// Change how reminders look and sound
     Reminders {
         /// Show "Event at 16:00" without the title
@@ -326,12 +344,51 @@ async fn run(command: Command) -> Result<(), Failure> {
             Some(Access::Deny { app }) => manager.set_access(&app, &[]).await?,
             Some(Access::Forget { app }) => manager.forget_app(&app).await?,
         },
+        Command::Holidays { show, country, location, religions, moon } => {
+            let auto = |text: String| if text.eq_ignore_ascii_case("auto") { String::new() } else { text };
+            let names = |text: String| {
+                let names = text.split(',').map(|name| name.trim().to_lowercase());
+                names.filter(|name| !name.is_empty() && name != "none").collect()
+            };
+            let changes = Settings {
+                holidays: show,
+                country: country.map(|code| auto(code).to_uppercase()),
+                use_location: location,
+                religions: religions.map(names),
+                moon: moon.map(auto),
+                ..Settings::default()
+            };
+            if changes != Settings::default() {
+                manager.change_settings(&changes).await?;
+            }
+            holidays(&manager, &mut out).await?;
+        }
         Command::Reminders { hide_details, sound } => {
-            manager.change_settings(&Settings { hide_details, sound }).await?;
+            manager.change_settings(&Settings { hide_details, sound, ..Settings::default() }).await?;
             let now = manager.settings().await?;
             let word = |on: Option<bool>| if on == Some(true) { "yes" } else { "no" };
             writeln!(out, "Hide details: {}\nSound: {}", word(now.hide_details), word(now.sound))?;
         }
+    }
+    Ok(())
+}
+
+async fn holidays(manager: &ManagerProxy<'_>, out: &mut impl Write) -> Result<(), Failure> {
+    let (region, now) = (manager.region().await?, manager.settings().await?);
+    let from = match region.found_by.as_str() {
+        "choice" => "chosen by you",
+        "location" => "from the location service",
+        "zone" => "from the time zone",
+        _ => "not known",
+    };
+    let word = |on: Option<bool>| if on == Some(true) { "yes" } else { "no" };
+    writeln!(out, "Public holidays: {}", word(now.holidays))?;
+    writeln!(out, "Country: {} ({from})", if region.name.is_empty() { "none" } else { &region.name })?;
+    writeln!(out, "Ask the location service: {}", word(now.use_location))?;
+    writeln!(out, "Hijri months begin {} days after the calculated day", region.moon)?;
+    for religion in manager.list_religions().await? {
+        let shown = if religion.shown { "shown" } else { "not shown" };
+        writeln!(out, "{}: {shown}, {}  ({})", religion.name, religion.color, religion.id)?;
     }
     Ok(())
 }
@@ -345,7 +402,11 @@ async fn calendars(
     match action {
         None => {
             for info in calendar.list_calendars().await? {
-                let marks = [(info.default, " (default)"), (info.hidden, " (hidden)")];
+                let marks = [
+                    (info.default, " (default)"),
+                    (info.hidden, " (hidden)"),
+                    (info.read_only, " (cannot be changed)"),
+                ];
                 let marks: String = marks.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect();
                 writeln!(out, "{}{marks}", info.name)?;
             }

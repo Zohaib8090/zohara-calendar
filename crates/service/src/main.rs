@@ -70,6 +70,7 @@ async fn run() -> Result<(), Failure> {
     let (mut stop, mut interrupt) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
     tokio::select! {
         ended = api::remind(bus.clone(), shared.clone()) => ended?,
+        ended = api::follow_place(bus.clone(), shared.clone()) => ended?,
         ended = api::forget_callers(bus, shared) => ended?,
         _ = stop.recv() => {}
         _ = interrupt.recv() => {}

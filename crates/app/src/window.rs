@@ -8,7 +8,7 @@ use gtk::{gdk, gio, glib};
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use zohara_calendar_client::{CalendarInfo, Changes, Error, Event, moment};
+use zohara_calendar_client::{CalendarInfo, Changes, Error, Event, Region, Settings, moment};
 
 use crate::agenda::Agenda;
 use crate::board::Rect;
@@ -25,6 +25,8 @@ pub struct Window {
     pub service: Service,
     pub prefs: RefCell<Prefs>,
     pub calendars: RefCell<Vec<CalendarInfo>>,
+    /// The country, and how its Hijri months begin.
+    pub region: RefCell<Region>,
     pub items: RefCell<Rc<Vec<Item>>>,
     /// The day that everything is about.
     pub date: Cell<Date>,
@@ -118,6 +120,7 @@ impl Window {
             window,
             service,
             calendars: RefCell::new(calendars),
+            region: RefCell::default(),
             items: RefCell::default(),
             date: Cell::new(now.date()),
             keyboard: Cell::new(false),
@@ -151,7 +154,41 @@ impl Window {
         w.window.set_content(Some(&w.toasts));
         w.list_calendars();
         w.go_to(now.date(), None);
+        w.learn_region();
         w
+    }
+
+    /// Asks where we are, and shows the page again if that changes it.
+    fn learn_region(self: &Rc<Self>) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            // Older versions kept the sighting of the moon here.
+            let old = std::mem::take(&mut w.prefs.borrow_mut().hijri_adjust);
+            if old != 0 {
+                let changes = Settings { moon: Some((-old).to_string()), ..Settings::default() };
+                if w.service.manage(|api| async move { api.change_settings(&changes).await }).await.is_ok() {
+                    w.prefs.borrow().save();
+                }
+            }
+            w.refresh_region().await;
+            w.redraw();
+        });
+    }
+
+    async fn refresh_region(&self) {
+        if let Ok(region) = self.service.manage(|api| async move { api.region().await }).await {
+            self.region.replace(region);
+        }
+    }
+
+    /// Days to add to the calculated Hijri date here.
+    pub fn hijri_adjust(&self) -> i8 {
+        -(self.region.borrow().moon.clamp(-2, 2) as i8)
+    }
+
+    /// The calendars that events can be put into.
+    pub fn own_calendars(&self) -> Vec<CalendarInfo> {
+        self.calendars.borrow().iter().filter(|calendar| !calendar.read_only).cloned().collect()
     }
 
     fn build(self: &Rc<Self>) {
@@ -402,6 +439,7 @@ impl Window {
                 while changes.try_recv().is_ok() {}
                 let Some(w) = weak.upgrade() else { return };
                 w.refresh_calendars().await;
+                w.refresh_region().await;
                 w.reload();
             }
         });
@@ -544,7 +582,7 @@ impl Window {
                 self.month.fill(self, weeks, 7, gutter, Some(date), now);
                 self.stack.set_visible_child_name("month");
                 if prefs.hijri {
-                    subtitle = hijri_months(date.first_of_month(), date.last_of_month(), prefs.hijri_adjust);
+                    subtitle = hijri_months(date.first_of_month(), date.last_of_month(), self.hijri_adjust());
                 }
                 date.strftime("%B %Y").to_string()
             }
@@ -557,12 +595,12 @@ impl Window {
                     subtitle = format!("Week {}", model::week_number(model::week_start(date, prefs.first())));
                 }
                 if prefs.hijri {
-                    subtitle = hijri_months(first, last, prefs.hijri_adjust);
+                    subtitle = hijri_months(first, last, self.hijri_adjust());
                 }
                 match prefs.view {
                     View::Day => {
                         if prefs.hijri {
-                            subtitle = words::hijri(date, prefs.hijri_adjust).unwrap_or_default();
+                            subtitle = words::hijri(date, self.hijri_adjust()).unwrap_or_default();
                         }
                         words::long_date(date)
                     }
@@ -668,6 +706,10 @@ impl Window {
                 });
             });
             row.append(&check);
+            if calendar.read_only {
+                self.list.append(&row);
+                continue;
+            }
             let edit = gtk::Button::builder().icon_name("view-more-symbolic").css_classes(["flat"]).build();
             edit.set_tooltip_text(Some(&format!("Change {}", calendar.name)));
             edit.set_valign(gtk::Align::Center);
@@ -759,6 +801,9 @@ impl Window {
 
     /// Moves the start by some minutes and makes it longer by others.
     pub fn shift(self: &Rc<Self>, item: &Item, by: i64, longer: i64) {
+        if item.instance.read_only {
+            return;
+        }
         let (w, event) = (self.clone(), item.instance.clone());
         // Each time stays on its own clock.
         let moved = |text: &str, minutes: i64| {
@@ -785,6 +830,9 @@ impl Window {
     }
 
     pub fn delete(self: &Rc<Self>, item: &Item) {
+        if item.instance.read_only {
+            return self.tell("Holidays can be hidden, but not deleted");
+        }
         let (w, event) = (self.clone(), item.instance.clone());
         glib::spawn_future_local(async move {
             let Some(scope) = w.scope(event.repeats, "Delete", Reach::Any).await else { return };
@@ -918,7 +966,7 @@ impl Window {
                     .items
                     .borrow()
                     .iter()
-                    .find(|i| i.instance.id == id && i.instance.occurrence == occurrence)
+                    .find(|i| i.instance.id == id && i.instance.occurrence == event.occurrence)
                     .cloned();
                 if let Some(item) = found {
                     let day = item.first_day();
@@ -927,6 +975,7 @@ impl Window {
                         _ => Some((w.hours.head.board.clone(), Rect::new(80.0, 0.0, 1.0, 1.0))),
                     };
                     match (w.view(), rect) {
+                        (View::Agenda, _) | (_, None) if event.read_only => {}
                         (View::Agenda, _) | (_, None) => crate::form::open(&w, crate::form::Draft::edit(&event)),
                         (_, Some((board, rect))) => peek::details(&w, &board, rect, &item),
                     }

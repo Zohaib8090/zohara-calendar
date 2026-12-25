@@ -13,7 +13,8 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, fdo, interface};
 use zohara_calendar_client::{
-    AppAccess, CalendarChanges, CalendarInfo, Changes, Error, Event, FileReport, Instance, Past, Settings,
+    AppAccess, CalendarChanges, CalendarInfo, Changes, Error, Event, FileReport, Instance, Past, Region, Religion,
+    Settings,
 };
 use zohara_calendar_store::Access;
 
@@ -37,6 +38,8 @@ pub struct Shared {
     folder: PathBuf,
     /// Something changed, so the next reminder may be another one.
     changed: Notify,
+    /// What decides about the country has changed.
+    moved: Notify,
     callers: Mutex<HashMap<String, Caller>>,
     /// One question at a time, whoever asks.
     asking: tokio::sync::Mutex<()>,
@@ -48,6 +51,7 @@ impl Shared {
             state: Mutex::new(state),
             folder,
             changed: Notify::new(),
+            moved: Notify::new(),
             callers: Mutex::new(HashMap::new()),
             asking: tokio::sync::Mutex::new(()),
         })
@@ -71,6 +75,14 @@ impl Shared {
         }
         let proxy = fdo::DBusProxy::new(bus).await?;
         let caller = access::identify(&proxy, &sender).await?;
+        if caller.system {
+            // Allowed from the start, and listed in the settings like others.
+            let state = self.state();
+            if state.store.access(&caller.app).map_err(failure)? == Access::default() {
+                let access = Access { allowed: READ | BUSY, denied: 0 };
+                state.store.set_access(&caller.app, &caller.name, access).map_err(failure)?;
+            }
+        }
         let mut callers = self.callers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A name on the bus is never used twice, so what is known stays true.
         callers.insert(sender, caller.clone());
@@ -209,6 +221,13 @@ impl Calendar1 {
         open_app(bus, "compose", Value::from(fields)).await
     }
 
+    async fn open_event(&self, id: &str, occurrence: &str, #[zbus(connection)] bus: &Connection) -> Result<()> {
+        if id.is_empty() {
+            return Err(Error::Invalid("which event?".into()));
+        }
+        open_app(bus, "open", Value::from((id, occurrence))).await
+    }
+
     async fn request_access(
         &self,
         level: &str,
@@ -281,6 +300,27 @@ impl Calendar1 {
     ) -> Result<Event> {
         self.shared.require(bus, &header, READ).await?;
         self.read(|state| state.event(id, occurrence))
+    }
+
+    async fn get_next(
+        &self,
+        limit: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<Vec<Instance>> {
+        self.shared.require(bus, &header, READ).await?;
+        self.read(|state| state.next(limit))
+    }
+
+    async fn get_days(
+        &self,
+        first: &str,
+        last: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<Vec<(String, u32, Vec<String>)>> {
+        self.shared.require(bus, &header, READ).await?;
+        self.read(|state| state.days(first, last))
     }
 
     async fn search(
@@ -447,6 +487,7 @@ impl Calendar1 {
         #[zbus(connection)] bus: &Connection,
     ) -> Result<()> {
         self.shared.require(bus, &header, CHANGE).await?;
+        crate::region::changeable(id)?;
         let until = Timestamp::now() + SignedDuration::from_mins(minutes.clamp(1, 60 * 24 * 30).into());
         self.read(|state| {
             let viewer = state.viewer();
@@ -469,6 +510,11 @@ impl Calendar1 {
         self.read(|state| state.store.end_snooze(id, occurrence).map_err(failure))?;
         tell_readers(&self.shared, bus, "ReminderDismissed", id, occurrence).await;
         Ok(())
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
     }
 
     #[zbus(signal)]
@@ -561,9 +607,16 @@ impl Manager {
         #[zbus(connection)] bus: &Connection,
     ) -> Result<Settings> {
         self.shared.own(bus, &header).await?;
+        let text = |key: &str| self.shared.state().store.meta(key).map_err(failure);
+        let religions = self.shared.state().religions()?;
         Ok(Settings {
             hide_details: Some(self.shared.setting("hide_details", false)),
             sound: Some(self.shared.setting("sound", true)),
+            holidays: Some(self.shared.setting("holidays", true)),
+            country: Some(text("country")?.unwrap_or_default()),
+            use_location: Some(self.shared.setting("use_location", true)),
+            religions: Some(religions.into_iter().filter(|r| r.shown).map(|r| r.id).collect()),
+            moon: Some(text("moon")?.unwrap_or_default()),
         })
     }
 
@@ -574,13 +627,96 @@ impl Manager {
         #[zbus(connection)] bus: &Connection,
     ) -> Result<()> {
         self.shared.own(bus, &header).await?;
-        let state = self.shared.state();
-        for (key, value) in [("hide_details", changes.hide_details), ("sound", changes.sound)] {
-            if let Some(value) = value {
-                state.store.set_meta(key, if value { "1" } else { "0" }).map_err(failure)?;
+        let region = {
+            let state = self.shared.state();
+            let region = state.change_region(&changes)?;
+            for (key, value) in [("hide_details", changes.hide_details), ("sound", changes.sound)] {
+                if let Some(value) = value {
+                    state.store.set_meta(key, if value { "1" } else { "0" }).map_err(failure)?;
+                }
             }
+            region
+        };
+        if region {
+            tell_changed(bus, &self.shared).await;
+        }
+        if changes.country.is_some() || changes.use_location.is_some() {
+            self.shared.moved.notify_one();
         }
         Ok(())
+    }
+
+    async fn region(&self, #[zbus(header)] header: Header<'_>, #[zbus(connection)] bus: &Connection) -> Result<Region> {
+        self.shared.own(bus, &header).await?;
+        self.shared.state().region()
+    }
+
+    async fn list_countries(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<Vec<(String, String)>> {
+        self.shared.own(bus, &header).await?;
+        Ok(crate::place::all().into_iter().map(|(code, name)| (code.to_owned(), name.to_owned())).collect())
+    }
+
+    async fn list_religions(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<Vec<Religion>> {
+        self.shared.own(bus, &header).await?;
+        self.shared.state().religions()
+    }
+}
+
+/// Says that every calendar may look different now, without a change to undo.
+async fn tell_changed(bus: &Connection, shared: &Shared) {
+    let (calendars, revision) = {
+        let state = shared.state();
+        (state.calendar_ids(), state.store.revision().unwrap_or_default())
+    };
+    if let Ok(emitter) = SignalEmitter::new(bus, PATH) {
+        let _ = Calendar1::changed(&emitter, calendars, revision).await;
+    }
+}
+
+/// Keeps the country right: asks the location service now and then, and looks
+/// whether the time zone has changed.
+pub async fn follow_place(bus: Connection, shared: Arc<Shared>) -> zbus::Result<()> {
+    const LOOK: Duration = Duration::from_secs(15 * 60);
+    /// Looks between two questions to the location service.
+    const PATIENT: u32 = 48;
+    let mut before = shared.state().region().ok();
+    let mut wait = 0;
+    loop {
+        if wait == 0 && shared.state().wants_location() {
+            wait = PATIENT;
+            match crate::place::locate().await {
+                Ok(country) => {
+                    let _ = shared.state().located(country);
+                }
+                // There may be none, or it is switched off. The time zone does.
+                Err(error) => eprintln!("the location service was not used: {error}"),
+            }
+        }
+        let _ = shared.state().settle();
+        let now = shared.state().region().ok();
+        if now != before {
+            // In another country, ask again.
+            if now.as_ref().is_some_and(|now| now.found_by == "zone") && before.is_some() {
+                wait = wait.min(1);
+            }
+            before = now;
+            tell_changed(&bus, &shared).await;
+        }
+        tokio::select! {
+            () = shared.moved.notified() => {
+                wait = 0;
+                before = shared.state().region().ok();
+            }
+            () = tokio::time::sleep(LOOK) => wait = wait.saturating_sub(1),
+        }
     }
 }
 

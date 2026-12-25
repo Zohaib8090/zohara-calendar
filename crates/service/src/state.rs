@@ -1,7 +1,10 @@
 //! The calendar itself, without D-Bus: every call an app can make, and what
 //! it does to the store.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
+use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use zohara_calendar_client as wire;
 use zohara_calendar_client::{CalendarChanges, Changes, Error, moment};
@@ -13,6 +16,7 @@ use zohara_calendar_core::{
 use zohara_calendar_store::{self as store, Calendar, Entry, Store};
 
 use crate::edit::{Edit, minutes_before};
+use crate::region::{changeable, is_day};
 
 /// The most occurrences one answer holds.
 const MAX_SHOWN: usize = 20_000;
@@ -92,9 +96,10 @@ impl State {
     pub fn calendars(&self) -> Result<Vec<wire::CalendarInfo>> {
         let default = self.store.default_calendar().map_err(failure)?.id;
         let all = self.store.calendars().map_err(failure)?;
-        Ok(all
+        let mut all: Vec<_> = all
             .into_iter()
             .map(|calendar| wire::CalendarInfo {
+                read_only: false,
                 default: calendar.id == default,
                 id: calendar.id,
                 name: calendar.name,
@@ -103,7 +108,9 @@ impl State {
                 reminders: calendar.reminders,
                 day_reminders: calendar.day_reminders,
             })
-            .collect())
+            .collect();
+        all.extend(self.day_calendars()?);
+        Ok(all)
     }
 
     fn window(&self, start: i64, end: i64) -> Result<Window> {
@@ -128,8 +135,53 @@ impl State {
         entries.retain(shown);
         let series = entries.iter().map(|entry| &*entry.series);
         let (found, complete) = calendar::occurrences_of(series, &window, MAX_SHOWN);
-        let found = found.iter().map(|(at, o)| instance(&entries[*at], o, &calendars)).collect();
+        let mut found: Vec<_> = found.iter().map(|(at, o)| instance(&entries[*at], o, &calendars)).collect();
+        found.extend(self.day_instances(start, end, wanted)?);
+        found.sort_by_key(|instance| instance.starts_at);
         Ok((found, complete))
+    }
+
+    /// What is going on now and what comes next, no further than a year away.
+    pub fn next(&mut self, limit: u32) -> Result<Vec<wire::Instance>> {
+        let (limit, now) = (limit.clamp(1, 1000) as usize, Timestamp::now().as_second());
+        let mut found = Vec::new();
+        for days in [2, 30, 366] {
+            found = self.instances(now, now + days * 86_400, &[])?.0;
+            found.retain(|instance| instance.ends_at > now && instance.status != "cancelled");
+            if found.len() >= limit {
+                break;
+            }
+        }
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    /// The days that have something on them, how much, and its colours.
+    pub fn days(&mut self, first: &str, last: &str) -> Result<Vec<(String, u32, Vec<String>)>> {
+        let read = |text: &str| text.parse::<Date>().map_err(|_| invalid("a date is written like 2027-01-05"));
+        let (first, last) = (read(first)?, read(last)?);
+        let viewer = self.viewer();
+        let midnight = |day: Date| viewer.to_ambiguous_timestamp(day.to_datetime(Time::midnight())).compatible();
+        let from = midnight(first).map_err(|_| invalid("the time is outside the calendar"))?.as_second();
+        let to = last.tomorrow().and_then(midnight).map_err(|_| invalid("the time is outside the calendar"))?;
+        let mut days: BTreeMap<Date, (u32, Vec<String>)> = BTreeMap::new();
+        for instance in self.instances(from, to.as_second(), &[])?.0 {
+            let day_of = |at: i64| Timestamp::from_second(at).map(|at| viewer.to_datetime(at).date());
+            // It is not on a day that begins as it ends.
+            let ends = (instance.ends_at - 1).max(instance.starts_at);
+            let (Ok(starts), Ok(ends)) = (day_of(instance.starts_at), day_of(ends)) else { continue };
+            let mut day = starts.max(first);
+            while day <= ends.min(last) {
+                let (count, colors) = days.entry(day).or_default();
+                *count += 1;
+                if colors.len() < 4 && !colors.contains(&instance.color) {
+                    colors.push(instance.color.clone());
+                }
+                let Ok(next) = day.tomorrow() else { break };
+                day = next;
+            }
+        }
+        Ok(days.into_iter().map(|(day, (count, colors))| (day.to_string(), count, colors)).collect())
     }
 
     /// Times that are taken, joined where they touch, without saying by what.
@@ -164,6 +216,9 @@ impl State {
     }
 
     pub fn event(&mut self, id: &str, occurrence: &str) -> Result<wire::Event> {
+        if is_day(id) {
+            return self.day_event(id, occurrence);
+        }
         let entry = self.store.entry(id).map_err(failure)?;
         let calendar = self.store.calendar(&entry.calendar).map_err(failure)?;
         let o = self.occurrence(&entry.series, occurrence)?;
@@ -190,6 +245,7 @@ impl State {
             status: status(event).into(),
             busy: event.availability == Availability::Busy,
             private: event.private,
+            read_only: false,
             id: entry.id.clone(),
             calendar: entry.calendar.clone(),
             revision: entry.revision,
@@ -203,6 +259,9 @@ impl State {
         let entries = self.store.search(text, limit).map_err(failure)?;
         let (viewer, now) = (self.viewer(), Timestamp::now());
         let mut found: Vec<(i64, wire::Instance)> = Vec::new();
+        for day in self.search_days(text)? {
+            found.push((day.starts_at - now.as_second(), day));
+        }
         for entry in &entries {
             let next = first_from(&entry.series, now, &viewer);
             let Some(o) = next.or_else(|| first_from(&entry.series, Timestamp::MIN, &viewer)) else { continue };
@@ -213,10 +272,11 @@ impl State {
             found.push((order, instance(entry, &o, &calendars)));
         }
         found.sort_by_key(|(order, _)| *order);
-        Ok(found.into_iter().map(|(_, instance)| instance).collect())
+        Ok(found.into_iter().map(|(_, instance)| instance).take(limit).collect())
     }
 
     fn calendar_or_default(&self, id: &str) -> Result<Calendar> {
+        changeable(id)?;
         if id.is_empty() { self.store.default_calendar() } else { self.store.calendar(id) }.map_err(failure)
     }
 
@@ -253,7 +313,7 @@ impl State {
             scope = Scope::All;
         }
         let calendar = match edit.calendar() {
-            Some(to) => self.store.calendar(to).map_err(failure)?.id,
+            Some(to) => self.calendar_or_default(to)?.id,
             None => entry.calendar.clone(),
         };
         if scope != Scope::All && calendar != entry.calendar {
@@ -336,6 +396,7 @@ impl State {
     /// The event, if it is still the one the app has seen. Zero means that the
     /// app does not mind.
     fn current(&mut self, id: &str, revision: u64) -> Result<Entry> {
+        changeable(id)?;
         let entry = self.store.entry(id).map_err(failure)?;
         if revision != 0 && revision != entry.revision {
             return Err(Error::Conflict("the event has been changed in the meantime".into()));
@@ -345,13 +406,16 @@ impl State {
 
     /// A colour that no calendar has yet, so that they can be told apart.
     fn free_color(&self) -> Result<&'static str> {
-        const COLORS: [&str; 6] = ["#4c8dff", "#5fbf6a", "#e0a84b", "#f0806a", "#a98bf0", "#3fb8af"];
-        let calendars = self.store.calendars().map_err(failure)?;
+        const COLORS: [&str; 6] = ["#4c8dff", "#e0a84b", "#3fb8af", "#f0806a", "#a98bf0", "#5fbf6a"];
+        let calendars = self.calendars()?;
         let used = |color: &&str| calendars.iter().filter(|c| c.color.eq_ignore_ascii_case(color)).count();
         Ok(COLORS.into_iter().min_by_key(used).unwrap_or(COLORS[0]))
     }
 
     pub fn put_calendar(&mut self, app: &str, id: Option<&str>, changes: &CalendarChanges) -> Result<(String, u64)> {
+        if let Some(id) = id.filter(|id| is_day(id)) {
+            return self.hide_days(id, changes);
+        }
         let mut calendar = match id {
             Some(id) => self.store.calendar(id).map_err(failure)?,
             None if self.store.calendars().map_err(failure)?.len() >= MAX_CALENDARS => {
@@ -389,6 +453,7 @@ impl State {
     }
 
     pub fn delete_calendar(&mut self, app: &str, id: &str) -> Result<u64> {
+        changeable(id)?;
         let name = self.store.calendar(id).map_err(failure)?.name;
         let what = format!("Deleted the calendar {name}");
         self.store.change(app, &what, |change| change.remove_calendar(id)).map(|((), r)| r).map_err(failure)
@@ -482,7 +547,7 @@ impl State {
     /// The calendars that a change touched are not kept track of, so a signal
     /// names them all when it matters.
     pub fn calendar_ids(&self) -> Vec<String> {
-        self.store.calendars().map(|all| all.into_iter().map(|c| c.id).collect()).unwrap_or_default()
+        self.calendars().map(|all| all.into_iter().map(|c| c.id).collect()).unwrap_or_default()
     }
 }
 
@@ -512,6 +577,7 @@ fn instance(entry: &Entry, o: &Occurrence<'_>, calendars: &[Calendar]) -> wire::
         reminds: !o.event.reminders.is_empty(),
         status: status(o.event).into(),
         busy: o.event.availability == Availability::Busy,
+        read_only: false,
     }
 }
 

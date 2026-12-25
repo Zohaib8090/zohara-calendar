@@ -82,7 +82,7 @@ pub fn calendar(w: &Rc<Window>, now: Option<CalendarInfo>) {
         let last = adw::PreferencesGroup::new();
         let export = button_row("Save as a file…");
         let delete = button_row("Delete this calendar");
-        delete.set_visible(w.calendars.borrow().len() > 1);
+        delete.set_visible(w.own_calendars().len() > 1);
         last.add(&export);
         last.add(&delete);
         page.add(&last);
@@ -231,7 +231,7 @@ pub async fn import(w: &Rc<Window>, file: gio::File) {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
     page.append(&gtk::Label::builder().label(&body).wrap(true).xalign(0.0).max_width_chars(44).build());
     let menu = crate::peek::calendar_menu(w, "");
-    let calendars = w.calendars.borrow().clone();
+    let calendars = w.own_calendars();
     if calendars.len() > 1 {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.append(&gtk::Label::new(Some("Add to")));
@@ -282,7 +282,7 @@ fn describe(look: &FileReport) -> String {
 pub fn export(w: &Rc<Window>, id: Option<String>) {
     let w = w.clone();
     glib::spawn_future_local(async move {
-        let calendars = w.calendars.borrow().clone();
+        let calendars = w.own_calendars();
         let chosen = match id {
             Some(id) => calendars.into_iter().find(|c| c.id == id),
             None if calendars.len() == 1 => calendars.into_iter().next(),
@@ -425,7 +425,8 @@ pub fn about(w: &Rc<Window>) {
     page.append(&name);
     let version = format!("Version {}, for Zohara OS", env!("CARGO_PKG_VERSION"));
     page.append(&gtk::Label::builder().label(version).css_classes(["z-dim"]).build());
-    let words = "Your events stay on this computer, in one file that only you can read. Nothing is sent anywhere.";
+    let words =
+        "Your events stay on this computer, in one file that only you can read. No event is ever sent anywhere.";
     page.append(&gtk::Label::builder().label(words).wrap(true).justify(gtk::Justification::Center).build());
     let who = chip::label("Made by Zohaib Baig", "z-dim");
     who.set_halign(gtk::Align::Center);

@@ -1,6 +1,7 @@
 # Zohara Calendar
 
 A calendar for Zohara OS. Month, week, day and agenda, repeating events, reminders, search, Hijri dates and `.ics` files.
+Public holidays of your country and religious days, each religion in its own colour, are there from the start.
 Your events stay on your computer, with no account.
 
 ![A month in the dark theme](docs/images/month-dark.png)
@@ -35,7 +36,8 @@ curl -fsSL https://raw.githubusercontent.com/Zohaib8090/zohara-calendar/calendar
 | `crates/app` | The window |
 | `crates/ui` | The look that all apps of Zohara OS share: colours, sizes and basic parts |
 
-Any app can use the calendar. [docs/API.md](docs/API.md) lists every call.
+Any app can use the calendar. [apis.md](apis.md) lists every call, and how a desktop's
+compositor and shell use them.
 
 ## What the core does
 
@@ -64,7 +66,7 @@ cargo test
 cargo test --release -- --ignored --nocapture
 ```
 
-They need `dbus-daemon` and the headers of SQLite, GTK 4 and libadwaita. The first command includes thousands of random rules that are worked out twice, here and by the separate
+They need `dbus-daemon`, `dbus-send` and the headers of SQLite, GTK 4 and libadwaita. The first command includes thousands of random rules that are worked out twice, here and by the separate
 [`rrule`](https://crates.io/crates/rrule) library, and compared. It also starts the real service on a
 bus of its own and uses it the way another app would. The second checks 50,000 events and files made to do harm.
 
@@ -75,4 +77,8 @@ You may use, copy, change and share this project, but you may not train AI model
 Because of that restriction it is not the standard MIT License and not open source by the usual definition.
 
 The table of Windows time zone names follows the Unicode CLDR data, copyright (c) 1991-2026 Unicode, Inc., under the
-[Unicode License v3](https://www.unicode.org/license.txt). The libraries it uses keep their own licenses.
+[Unicode License v3](https://www.unicode.org/license.txt).
+The dates of holidays come from the Python package [`holidays`](https://github.com/vacanza/holidays), under the MIT
+License in [data/holidays.LICENSE](data/holidays.LICENSE). The borders of countries are from
+[Natural Earth](https://www.naturalearthdata.com), in the public domain. `scripts/make-days.py` makes both files.
+ The libraries it uses keep their own licenses.

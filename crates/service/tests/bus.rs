@@ -124,10 +124,16 @@ impl World {
     }
 
     async fn start(&mut self) {
+        self.start_in("Asia/Karachi").await;
+    }
+
+    async fn start_in(&mut self, zone: &str) {
         let service = Command::new(env!("CARGO_BIN_EXE_zohara-calendar-service"))
             .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+            // One bus for both: the location service is on the system's.
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &self.address)
             .env("XDG_DATA_HOME", &self.folder)
-            .env("TZ", "Asia/Karachi")
+            .env("TZ", zone)
             .spawn()
             .unwrap();
         self.service = Some(service);
@@ -203,7 +209,7 @@ fn midnight(day: &str) -> i64 {
 
 fn starts(found: &(Vec<Instance>, bool)) -> Vec<&str> {
     assert!(found.1);
-    found.0.iter().map(|i| &i.start[..16]).collect()
+    found.0.iter().filter(|i| !i.read_only).map(|i| &i.start[..16]).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -257,6 +263,11 @@ async fn an_app_has_to_be_allowed() {
 async fn a_repeating_event_from_start_to_finish() {
     let mut world = World::new().await;
     let calendar = world.allowed("full").await;
+    // This is about events alone.
+    let hide = CalendarChanges { hidden: Some(true), ..CalendarChanges::default() };
+    for days in ["holidays", "religion-islam"] {
+        calendar.update_calendar(days, &hide).await.unwrap();
+    }
     let mut changes = calendar.receive_changed().await.unwrap();
     let mut class = event("Class", &karachi("2027-01-04", "09:00"));
     class.repeat = Some("FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20270127".into());
@@ -411,7 +422,8 @@ async fn calendars_and_files() {
     let (from, to) = (midnight("2027-01-01"), midnight("2027-02-01"));
     let hide = CalendarChanges { hidden: Some(true), ..CalendarChanges::default() };
     calendar.update_calendar(&study, &hide).await.unwrap();
-    assert_eq!(calendar.get_instances(from, to, &[]).await.unwrap().0.len(), 1);
+    let shown = calendar.get_instances(from, to, &[]).await.unwrap().0;
+    assert_eq!(shown.iter().filter(|i| !i.read_only).count(), 1);
     assert_eq!(calendar.get_instances(from, to, &[&study, &personal]).await.unwrap().0.len(), 2);
     let gone = calendar.delete_calendar(&study).await.unwrap();
     assert!(matches!(calendar.delete_calendar(&personal).await, Err(Error::Invalid(_))));
@@ -474,4 +486,209 @@ async fn a_second_service_steps_aside_and_files_are_private() {
     let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode(folder.clone()), mode(folder.join("calendar.db"))), (0o700, 0o600));
     world.allowed("read").await;
+}
+
+/// The calendar's own programs are known by their folder and name, so this
+/// asks through one: the service's binary has only itself beside it, and a
+/// link to `busctl` would be resolved. A copy is not.
+async fn own_call(world: &World, method: &str, arguments: &[&str]) -> String {
+    let folder = PathBuf::from(env!("CARGO_BIN_EXE_zohara-calendar-service")).parent().unwrap().to_owned();
+    let program = folder.join(format!("zohara-calendar-test-{}", uuid::Uuid::new_v4()));
+    let path = std::env::var_os("PATH").unwrap();
+    let mut found = std::env::split_paths(&path).map(|p| p.join("dbus-send"));
+    std::fs::copy(found.find(|p| p.exists()).expect("dbus-send has to be installed"), &program).unwrap();
+    let output = Command::new(&program)
+        .env("DBUS_SESSION_BUS_ADDRESS", &world.address)
+        .args(["--session", "--print-reply", "--dest=os.zohara.Calendar1", "/os/zohara/Calendar1"])
+        .arg(format!("os.zohara.Calendar1.Manager.{method}"))
+        .args(arguments)
+        .output();
+    std::fs::remove_file(&program).unwrap();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{method}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A location service that says the person is in London.
+struct Place;
+
+#[interface(name = "org.freedesktop.GeoClue2.Manager")]
+impl Place {
+    async fn get_client(&self) -> zbus::zvariant::OwnedObjectPath {
+        "/client".try_into().unwrap()
+    }
+}
+
+#[derive(Default)]
+struct PlaceClient {
+    app: String,
+    level: u32,
+}
+
+#[interface(name = "org.freedesktop.GeoClue2.Client")]
+impl PlaceClient {
+    async fn start(&self, #[zbus(signal_emitter)] to: SignalEmitter<'_>) {
+        // The real one refuses whoever does not say who they are.
+        assert_eq!((self.app.as_str(), self.level), ("os.zohara.Calendar", 4));
+        let path = |path: &'static str| zbus::zvariant::ObjectPath::try_from(path).unwrap();
+        Self::location_updated(&to, path("/"), path("/location")).await.unwrap();
+    }
+    async fn stop(&self) {}
+    #[zbus(property)]
+    async fn desktop_id(&self) -> String {
+        self.app.clone()
+    }
+    #[zbus(property)]
+    async fn set_desktop_id(&mut self, id: String) {
+        self.app = id;
+    }
+    #[zbus(property)]
+    async fn requested_accuracy_level(&self) -> u32 {
+        self.level
+    }
+    #[zbus(property)]
+    async fn set_requested_accuracy_level(&mut self, level: u32) {
+        self.level = level;
+    }
+    #[zbus(signal)]
+    async fn location_updated(
+        to: &SignalEmitter<'_>,
+        old: zbus::zvariant::ObjectPath<'_>,
+        new: zbus::zvariant::ObjectPath<'_>,
+    ) -> zbus::Result<()>;
+}
+
+struct PlaceFound;
+
+#[interface(name = "org.freedesktop.GeoClue2.Location")]
+impl PlaceFound {
+    #[zbus(property)]
+    async fn latitude(&self) -> f64 {
+        51.5
+    }
+    #[zbus(property)]
+    async fn longitude(&self) -> f64 {
+        -0.1
+    }
+}
+
+fn titles(found: &(Vec<Instance>, bool)) -> Vec<&str> {
+    found.0.iter().map(|i| i.title.as_str()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holidays_are_there_without_asking() {
+    let world = World::new().await;
+    let calendar = world.allowed("full").await;
+    assert_eq!(calendar.version().await.unwrap(), env!("CARGO_PKG_VERSION"));
+    let all = calendar.list_calendars().await.unwrap();
+    let own: Vec<_> = all.iter().filter(|c| c.read_only).map(|c| (c.name.as_str(), c.color.as_str())).collect();
+    assert_eq!(own, [("Holidays in Pakistan", "#ef6f82"), ("Islamic days", "#3fae5c")]);
+
+    let year = calendar.get_instances(midnight("2026-01-01"), midnight("2027-01-01"), &[]).await.unwrap();
+    for name in ["Quaid-e-Azam Day", "Iqbal Day", "Independence Day", "First day of Ramadan", "Eid-ul-Fitr"] {
+        assert!(titles(&year).contains(&name), "{name}: {:?}", titles(&year));
+    }
+    let quaid = year.0.iter().find(|i| i.title == "Quaid-e-Azam Day").unwrap();
+    assert!(quaid.read_only && quaid.all_day && !quaid.busy);
+    assert_eq!((quaid.start.as_str(), quaid.end.as_str()), ("2026-12-25", "2026-12-26"));
+    let event = calendar.get_event(&quaid.id, &quaid.occurrence).await.unwrap();
+    assert_eq!((event.title.as_str(), event.notes.as_str()), ("Quaid-e-Azam Day", "Public holiday in Pakistan."));
+    assert!(event.read_only);
+    assert_eq!(calendar.search("ramadan first", 9).await.unwrap()[0].title, "First day of Ramadan");
+
+    // They take no time, and nobody can change them.
+    assert_eq!(calendar.free_busy(midnight("2026-12-25"), midnight("2026-12-26")).await.unwrap(), []);
+    let renamed = event_named("Mine");
+    let (id, day) = (quaid.id.as_str(), quaid.occurrence.as_str());
+    assert!(matches!(calendar.update_event(id, day, "all", 0, &renamed).await, Err(Error::Invalid(_))));
+    assert!(matches!(calendar.delete_event(id, day, "all", 0).await, Err(Error::Invalid(_))));
+    assert!(matches!(calendar.create_event("holidays", &event_named("Mine")).await, Err(Error::Invalid(_))));
+    assert!(matches!(calendar.delete_calendar("religion-islam").await, Err(Error::Invalid(_))));
+    assert!(matches!(calendar.export_ics("holidays").await, Err(Error::Invalid(_))));
+    assert!(matches!(calendar.snooze_reminder(id, day, 5).await, Err(Error::Invalid(_))));
+    let blue = CalendarChanges { color: Some("#4c8dff".into()), ..CalendarChanges::default() };
+    assert!(matches!(calendar.update_calendar("religion-islam", &blue).await, Err(Error::Invalid(_))));
+
+    let hide = CalendarChanges { hidden: Some(true), ..CalendarChanges::default() };
+    calendar.update_calendar("holidays", &hide).await.unwrap();
+    let year = calendar.get_instances(midnight("2026-01-01"), midnight("2027-01-01"), &[]).await.unwrap();
+    assert!(!titles(&year).contains(&"Iqbal Day") && titles(&year).contains(&"Eid-ul-Fitr"));
+    assert!(calendar.list_calendars().await.unwrap().iter().any(|c| c.id == "holidays" && c.hidden));
+}
+
+fn event_named(title: &str) -> Changes {
+    event(title, "2027-01-05")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desktop_can_show_the_calendar() {
+    let world = World::new().await;
+    let calendar = world.allowed("full").await;
+    let first = event("Walk", &karachi("2027-01-05", "09:00"));
+    let (id, _) = calendar.create_event("", &first).await.unwrap();
+    calendar.create_event("", &event("Late", &karachi("2027-01-05", "23:30"))).await.unwrap();
+    calendar.create_event("", &event("Trip", "2027-02-05")).await.unwrap();
+
+    // The dots of a month. The late one goes on into the 6th.
+    let days = calendar.get_days("2027-01-04", "2027-01-31").await.unwrap();
+    let seen: Vec<_> = days.iter().map(|(day, count, colors)| (day.as_str(), *count, colors.len())).collect();
+    // The 6th of January 2027 is also Isra and Miraj in Pakistan.
+    assert_eq!(seen[0], ("2027-01-05", 2, 1), "{days:?}");
+    assert_eq!(seen[1].0, "2027-01-06");
+    let february = calendar.get_days("2027-02-05", "2027-02-05").await.unwrap();
+    assert!(february[0].1 >= 2 && february[0].2.contains(&"#ef6f82".to_owned()), "Kashmir Day too: {february:?}");
+    assert!(matches!(calendar.get_days("soon", "2027-01-31").await, Err(Error::Invalid(_))));
+
+    let soon = event("Soon", &soon(3600));
+    calendar.create_event("", &soon).await.unwrap();
+    let next = calendar.get_next(200).await.unwrap();
+    assert!(next.iter().any(|i| i.title == "Soon"));
+    assert!(next.is_sorted_by_key(|i| i.starts_at));
+    assert_eq!(calendar.get_next(1).await.unwrap().len(), 1);
+
+    calendar.open_event(&id, "").await.unwrap();
+    assert_eq!(*world.app.0.lock().unwrap(), ["open 1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_country_comes_from_the_location_then_the_zone() {
+    let mut world = World::new().await;
+    let calendar = world.allowed("read").await;
+    let names =
+        |all: Vec<CalendarInfo>| -> Vec<String> { all.into_iter().filter(|c| c.read_only).map(|c| c.name).collect() };
+    assert_eq!(names(calendar.list_calendars().await.unwrap())[0], "Holidays in Pakistan");
+    assert!(own_call(&world, "Region", &[]).await.contains("\"zone\""));
+
+    // The same person with a location service, which knows better.
+    world.stop();
+    let _place = zbus::connection::Builder::address(world.address.as_str())
+        .unwrap()
+        .serve_at("/org/freedesktop/GeoClue2/Manager", Place)
+        .unwrap()
+        .serve_at("/client", PlaceClient::default())
+        .unwrap()
+        .serve_at("/location", PlaceFound)
+        .unwrap()
+        .name("org.freedesktop.GeoClue2")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    world.start().await;
+    let expected = ["Holidays in United Kingdom", "Islamic days"];
+    for _ in 0..100 {
+        if names(calendar.list_calendars().await.unwrap()) == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(names(calendar.list_calendars().await.unwrap()), expected);
+    assert!(own_call(&world, "Region", &[]).await.contains("\"location\""));
+
+    // They have flown to New York, and nobody has asked for the place yet.
+    drop(_place);
+    world.stop();
+    world.start_in("America/New_York").await;
+    assert_eq!(names(calendar.list_calendars().await.unwrap())[0], "Holidays in United States of America");
 }

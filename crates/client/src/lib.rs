@@ -81,6 +81,8 @@ pub struct Instance {
     /// `confirmed`, `tentative` or `cancelled`.
     pub status: String,
     pub busy: bool,
+    /// A holiday or a religious day. Nobody can change it.
+    pub read_only: bool,
 }
 
 /// Everything about an event, as it is on one of its days.
@@ -113,6 +115,7 @@ pub struct Event {
     pub status: String,
     pub busy: bool,
     pub private: bool,
+    pub read_only: bool,
 }
 
 /// A new event, or what to change about one. What is left out stays as it is.
@@ -150,6 +153,8 @@ pub struct CalendarInfo {
     pub reminders: Vec<i32>,
     /// Minutes before midnight, given to new events of a whole day.
     pub day_reminders: Vec<i32>,
+    /// Holidays and religious days. It can be hidden, and nothing else.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, SerializeDict, DeserializeDict, Type)]
@@ -207,6 +212,40 @@ pub struct Settings {
     /// Reminders say "Event at 16:00" and nothing more.
     pub hide_details: Option<bool>,
     pub sound: Option<bool>,
+    /// Show the public holidays of the country.
+    pub holidays: Option<bool>,
+    /// Such as `PK`. Empty finds it out.
+    pub country: Option<String>,
+    /// Whether the location service may be asked for the country.
+    pub use_location: Option<bool>,
+    /// Whose days to show; see [`Religion::id`].
+    pub religions: Option<Vec<String>>,
+    /// Days that a Hijri month begins after the calculated one, from `-2` to
+    /// `2`. Empty is what is usual in the country.
+    pub moon: Option<String>,
+}
+
+/// Where the person is, as far as the holidays go.
+#[derive(Clone, Debug, Default, PartialEq, SerializeDict, DeserializeDict, Type)]
+#[zvariant(signature = "dict")]
+pub struct Region {
+    /// Such as `PK`. Empty when it is not known.
+    pub country: String,
+    pub name: String,
+    /// `choice`, `location`, `zone` or nothing.
+    pub found_by: String,
+    /// Days that a Hijri month begins after the calculated one here.
+    pub moon: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, SerializeDict, DeserializeDict, Type)]
+#[zvariant(signature = "dict")]
+pub struct Religion {
+    pub id: String,
+    /// The name of its calendar.
+    pub name: String,
+    pub color: String,
+    pub shown: bool,
 }
 
 /// The calendar, for every app.
@@ -219,6 +258,8 @@ pub struct Settings {
 pub trait Calendar1 {
     fn show(&self, date: &str) -> Result<(), Error>;
     fn compose(&self, event: &Changes) -> Result<(), Error>;
+    /// Opens the app at an event.
+    fn open_event(&self, id: &str, occurrence: &str) -> Result<(), Error>;
 
     /// `add`, `busy`, `read` or `full`. Waits for the person to answer.
     fn request_access(&self, level: &str) -> Result<(), Error>;
@@ -229,6 +270,11 @@ pub trait Calendar1 {
     /// second value is false when there was too much to show.
     fn get_instances(&self, start: i64, end: i64, calendars: &[&str]) -> Result<(Vec<Instance>, bool), Error>;
     fn get_event(&self, id: &str, occurrence: &str) -> Result<Event, Error>;
+    /// What is going on now and what comes next, in order.
+    fn get_next(&self, limit: u32) -> Result<Vec<Instance>, Error>;
+    /// The days from `first` to `last` that have something on them, how much,
+    /// and up to four of its colours: enough for the dots of a small month.
+    fn get_days(&self, first: &str, last: &str) -> Result<Vec<(String, u32, Vec<String>)>, Error>;
     fn search(&self, text: &str, limit: u32) -> Result<Vec<Instance>, Error>;
     fn free_busy(&self, start: i64, end: i64) -> Result<Vec<(i64, i64)>, Error>;
 
@@ -262,6 +308,10 @@ pub trait Calendar1 {
     fn snooze_reminder(&self, id: &str, occurrence: &str, minutes: u32) -> Result<(), Error>;
     fn dismiss_reminder(&self, id: &str, occurrence: &str) -> Result<(), Error>;
 
+    /// Of the service, such as `0.3.0`.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn version(&self) -> zbus::Result<String>;
+
     #[zbus(signal)]
     fn changed(&self, calendars: Vec<String>, revision: u64);
     #[zbus(signal)]
@@ -285,4 +335,8 @@ pub trait Manager {
     fn forget_app(&self, app: &str) -> Result<(), Error>;
     fn settings(&self) -> Result<Settings, Error>;
     fn change_settings(&self, changes: &Settings) -> Result<(), Error>;
+    fn region(&self) -> Result<Region, Error>;
+    /// Codes and names, by name.
+    fn list_countries(&self) -> Result<Vec<(String, String)>, Error>;
+    fn list_religions(&self) -> Result<Vec<Religion>, Error>;
 }

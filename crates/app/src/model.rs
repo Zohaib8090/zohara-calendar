@@ -233,6 +233,7 @@ mod tests {
             reminds: false,
             status: String::new(),
             busy: true,
+            read_only: false,
         };
         Item::new(instance, &zone)
     }
