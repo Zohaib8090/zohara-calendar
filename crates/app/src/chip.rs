@@ -100,7 +100,18 @@ pub fn place_of(widget: &gtk::Widget) -> Option<(Board, Rect)> {
 }
 
 fn paint(frame: &gtk::Box, item: &Item) {
+    if item.instance.background {
+        frame.add_css_class("season");
+        return;
+    }
     frame.add_css_class(if item.instance.status == "tentative" { "outline" } else { "fill" });
+}
+
+/// What lies behind the days of a month. The board writes its name.
+pub fn season(w: &Rc<Window>, item: &Item, now: DateTime) -> gtk::Box {
+    let frame = frame(w, item, false, now);
+    frame.add_css_class("season");
+    frame
 }
 
 /// One line on a day, in the month and above the hours.

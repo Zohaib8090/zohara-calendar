@@ -234,6 +234,7 @@ mod tests {
             status: String::new(),
             busy: true,
             read_only: false,
+            background: false,
         };
         Item::new(instance, &zone)
     }

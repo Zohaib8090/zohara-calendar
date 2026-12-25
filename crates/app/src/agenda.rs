@@ -51,7 +51,13 @@ impl Agenda {
         let mut empty = true;
         for n in 0..self.days.get() {
             let Ok(day) = first.checked_add(n.days()) else { break };
-            let on = |i: &&Item| i.first_day() == day || i.is_bar() && (i.first_day()..=i.last_day()).contains(&day);
+            let on = |i: &&Item| {
+                if i.instance.background {
+                    // Once, where it begins or the list does.
+                    return i.first_day().max(first) == day;
+                }
+                i.first_day() == day || i.is_bar() && (i.first_day()..=i.last_day()).contains(&day)
+            };
             let mut here: Vec<&Item> = items.iter().filter(on).collect();
             if here.is_empty() && day != today {
                 continue;
@@ -158,7 +164,9 @@ pub fn row(w: &Rc<Window>, item: &Item, day: Date) -> gtk::Button {
         mark.add_css_class("hollow");
     }
     line.append(&mark);
-    let when = if item.is_bar() {
+    let when = if item.instance.background {
+        format!("Until {}", item.last_day().strftime("%-d %b"))
+    } else if item.is_bar() {
         "All day".to_owned()
     } else {
         let end = if item.end == item.start { String::new() } else { format!(" to {}", clock(item.end, twelve)) };

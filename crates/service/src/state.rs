@@ -147,7 +147,11 @@ impl State {
         let mut found = Vec::new();
         for days in [2, 30, 366] {
             found = self.instances(now, now + days * 86_400, &[])?.0;
-            found.retain(|instance| instance.ends_at > now && instance.status != "cancelled");
+            // A whole month that has begun would be the next thing for a month.
+            found.retain(|instance| {
+                let begun = instance.background && instance.starts_at <= now;
+                instance.ends_at > now && !begun && instance.status != "cancelled"
+            });
             if found.len() >= limit {
                 break;
             }
@@ -170,6 +174,11 @@ impl State {
             // It is not on a day that begins as it ends.
             let ends = (instance.ends_at - 1).max(instance.starts_at);
             let (Ok(starts), Ok(ends)) = (day_of(instance.starts_at), day_of(ends)) else { continue };
+            if instance.background && starts < first {
+                continue;
+            }
+            // Dots on every day of a month would say nothing.
+            let ends = if instance.background { starts } else { ends };
             let mut day = starts.max(first);
             while day <= ends.min(last) {
                 let (count, colors) = days.entry(day).or_default();
@@ -246,6 +255,7 @@ impl State {
             busy: event.availability == Availability::Busy,
             private: event.private,
             read_only: false,
+            background: false,
             id: entry.id.clone(),
             calendar: entry.calendar.clone(),
             revision: entry.revision,
@@ -578,6 +588,7 @@ fn instance(entry: &Entry, o: &Occurrence<'_>, calendars: &[Calendar]) -> wire::
         status: status(o.event).into(),
         busy: o.event.availability == Availability::Busy,
         read_only: false,
+        background: false,
     }
 }
 

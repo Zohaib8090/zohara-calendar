@@ -16,6 +16,7 @@ import holidays
 from holidays.calendars.buddhist import _BuddhistLunisolar
 from holidays.calendars.hebrew import _HebrewLunisolar
 from holidays.calendars.hindu import _HinduLunisolar
+from holidays.calendars.thai import _ThaiLunisolar
 from dateutil.easter import EASTER_ORTHODOX, easter
 
 YEARS = range(2020, 2041)
@@ -56,13 +57,50 @@ def dates_text(days):
     return ",".join(out)
 
 
+# How some countries name the parts of one feast.
+PARTS = [
+    r"(?:the )?(?:first|second|third|fourth|fifth|sixth) day of (.+)", r"(?:the )?day (?:preceding|following) (.+)",
+    r"(.+) second day", r"day after (eid.+|prophet.+|independence.+)", r"day before (sinhala.+)",
+    r"(.+?) \((?:second day|additional holiday|dashain)\)", r"(.+?) (?:extended|holiday|celebrations)",
+]
+
+
+def feast(name):
+    """What a part belongs to: “Second Day of Lunar New Year” to “Lunar New Year”."""
+    for part in PARTS:
+        found = re.fullmatch(part, name, re.I)
+        # These have a name of their own, which says more.
+        if found and not re.search(r"christmas|good friday|ramadan|mid-autumn|presidential|\bpublic$", name, re.I):
+            return found[1]
+    return name
+
+
+def joined(entries):
+    """A feast of several days once, from its first day to its last."""
+    whole = {feast(e[0]).lower(): feast(e[0]) for e in entries}
+    whole.update({e[0].lower(): e[0] for e in entries if feast(e[0]) == e[0]})
+    known = {e[0].lower() for e in entries}
+    out = []
+    for name, faith, sure, first, length in sorted(entries, key=lambda e: (e[3], -e[4])):
+        base = feast(name)
+        part = base != name
+        name = whole[base.lower()] if base.lower() in known else name
+        same = next((o for o in out[-6:] if o[0] == name and (first - o[3]).days <= o[4] + part), None)
+        if same and same[2] == sure:
+            same[4] = max(same[4], (first - same[3]).days + length)
+            continue
+        out.append([name, faith, sure, first, length])
+    return out
+
+
 def write_days(lines, entries):
-    """entries: (name, religion, sure, first day, length)"""
+    """entries: (name, religion, sure, first day, length). “season” in place of
+    sure is a long time that lies behind the days in it."""
     groups = {}
     for name, faith, sure, first, length in entries:
         groups.setdefault((name, faith, sure, length), []).append(first)
     for (name, faith, sure, length), days in sorted(groups.items()):
-        lines.append(f"{name}|{faith}|{'' if sure else '?'}|{length}|{dates_text(sorted(days))}")
+        lines.append(f"{name}|{faith}|{'season' if sure == 'season' else '' if sure else '?'}|{length}|{dates_text(sorted(days))}")
 
 
 def country(code):
@@ -87,7 +125,7 @@ def country(code):
             if after != day + timedelta(1):
                 entries.append((name, religion(name), sure, first, (day - first).days + 1))
                 first = after
-    return entries
+    return joined(entries)
 
 
 def christian(kind):
@@ -101,6 +139,50 @@ def christian(kind):
             yield ("Epiphany", "christian", True, date(y, 1, 6), 1)
             yield ("All Saints’ Day", "christian", True, date(y, 11, 1), 1)
             yield ("Christmas", "christian", True, date(y, 12, 25), 1)
+
+
+def seasons(faith, spans):
+    """spans: (name, first day, last day) from a year"""
+    for y in YEARS:
+        for name, first, last in spans(y):
+            if first and last:
+                yield (name, faith, "season", first, (last - first).days + 1)
+
+
+def lent(y):
+    e = easter(y)
+    fourth = date(y, 12, 24) - timedelta((date(y, 12, 24).weekday() + 1) % 7)
+    yield ("Lent", e - timedelta(46), e - timedelta(1))
+    yield ("Advent", fourth - timedelta(21), date(y, 12, 24))
+
+
+def fasts(before, nativity):
+    """Orthodox: the great fast before Easter, and the one before Christmas."""
+    def spans(y):
+        e = easter(y, EASTER_ORTHODOX)
+        yield ("Great Lent", e - timedelta(before), e - timedelta(1))
+        (month, day), last = nativity
+        yield ("Nativity Fast", date(y, month, day), date(y if last[0] == 12 else y + 1, *last))
+    return spans
+
+
+def one(got):
+    return next(iter(sorted(plain(got))), None)
+
+
+def hindu_seasons(y):
+    h = _HinduLunisolar()
+    day = lambda name: one([d for d in plain(getattr(h, name + "_date")(y)) if d.year == y])
+    around = lambda name, by: day(name) and day(name) + timedelta(by)
+    yield ("Diwali festival", around("diwali_india", -2), around("govardhan_puja", 1))
+    yield ("Navratri", day("sharad_navratri"), around("dussehra", -1))
+    yield ("Chaitra Navratri", day("chaitra_navratri"), day("ram_navami"))
+    yield ("Ganesh festival", day("ganesh_chaturthi"), day("anant_chaturdashi"))
+
+
+def vassa(y):
+    t = _ThaiLunisolar()
+    yield ("Vassa, the rains retreat", t.khao_phansa_date(y), t.ok_phansa_date(y))
 
 
 def table(faith, calendar, days):
@@ -118,7 +200,7 @@ def plain(got):
 
 
 def main():
-    lines = ["# Made by scripts/make-days.py. name | religion | ? if the moon decides | days | dates",
+    lines = ["# Made by scripts/make-days.py. name | religion | ? if the moon decides, season if it lies behind other days | days | dates",
              f"# from holidays {holidays.__version__}, https://github.com/vacanza/holidays, MIT",
              f"years {YEARS[0]} {YEARS[-1]}"]
     for code in sorted(c for c in holidays.list_supported_countries(include_aliases=False)):
@@ -127,22 +209,31 @@ def main():
             lines.append(f"@{code}")
             write_days(lines, entries)
     faiths = {
-        "christian": christian(None),
-        "orthodox": christian(EASTER_ORTHODOX),
+        "christian": [*christian(None), *seasons("christian", lent)],
+        "orthodox": [*christian(EASTER_ORTHODOX), *seasons("christian", fasts(48, ((11, 15), (12, 24))))],
+        "julian": [*christian(EASTER_ORTHODOX), *seasons("christian", fasts(48, ((11, 28), (1, 6))))],
+        "oriental": [*christian(EASTER_ORTHODOX), *seasons("christian", fasts(55, ((11, 25), (1, 6))))],
         "jewish": table("jewish", _HebrewLunisolar(), [
             ("Purim", "purim_date", 1), ("Passover", "passover_date", 8), ("Shavuot", "shavuot_date", 2),
             ("Rosh Hashanah", "rosh_hashanah_date", 2), ("Yom Kippur", "yom_kippur_date", 1),
             ("Sukkot", "sukkot_date", 7), ("Hanukkah", "hanukkah_date", 8)]),
-        "hindu": table("hindu", _HinduLunisolar(), [
+        # In Israel the feasts are a day shorter.
+        "jewish-israel": table("jewish", _HebrewLunisolar(), [
+            ("Purim", "purim_date", 1), ("Passover", "passover_date", 7), ("Shavuot", "shavuot_date", 1),
+            ("Rosh Hashanah", "rosh_hashanah_date", 2), ("Yom Kippur", "yom_kippur_date", 1),
+            ("Sukkot", "sukkot_date", 7), ("Hanukkah", "hanukkah_date", 8)]),
+        "hindu": [*table("hindu", _HinduLunisolar(), [
             ("Makar Sankranti", "makar_sankranti_date", 1), ("Maha Shivaratri", "maha_shivaratri_date", 1),
             ("Holi", "holi_date", 1), ("Ram Navami", "ram_navami_date", 1),
             ("Raksha Bandhan", "raksha_bandhan_date", 1), ("Janmashtami", "janmashtami_date", 1),
             ("Ganesh Chaturthi", "ganesh_chaturthi_date", 1), ("Dussehra", "dussehra_date", 1),
-            ("Diwali", "diwali_india_date", 1)]),
+            ("Diwali", "diwali_india_date", 1)]), *seasons("hindu", hindu_seasons)],
         "sikh": table("sikh", _HinduLunisolar(), [
             ("Guru Gobind Singh Jayanti", "guru_gobind_singh_jayanti_date", 1), ("Vaisakhi", "vaisakhi_date", 1),
             ("Guru Nanak Jayanti", "guru_nanak_jayanti_date", 1)]),
         "buddhist": table("buddhist", _BuddhistLunisolar(), [("Vesak", "vesak_date", 1)]),
+        "theravada": [*table("buddhist", _BuddhistLunisolar(), [("Vesak", "vesak_date", 1)]),
+                      *seasons("buddhist", vassa)],
     }
     for faith, entries in faiths.items():
         lines.append(f"@{faith}")

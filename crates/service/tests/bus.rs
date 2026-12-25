@@ -586,7 +586,7 @@ async fn holidays_are_there_without_asking() {
     assert_eq!(own, [("Holidays in Pakistan", "#ef6f82"), ("Islamic days", "#3fae5c")]);
 
     let year = calendar.get_instances(midnight("2026-01-01"), midnight("2027-01-01"), &[]).await.unwrap();
-    for name in ["Quaid-e-Azam Day", "Iqbal Day", "Independence Day", "First day of Ramadan", "Eid-ul-Fitr"] {
+    for name in ["Quaid-e-Azam Day", "Iqbal Day", "Independence Day", "Ramadan", "Eid-ul-Fitr"] {
         assert!(titles(&year).contains(&name), "{name}: {:?}", titles(&year));
     }
     let quaid = year.0.iter().find(|i| i.title == "Quaid-e-Azam Day").unwrap();
@@ -595,7 +595,19 @@ async fn holidays_are_there_without_asking() {
     let event = calendar.get_event(&quaid.id, &quaid.occurrence).await.unwrap();
     assert_eq!((event.title.as_str(), event.notes.as_str()), ("Quaid-e-Azam Day", "Public holiday in Pakistan."));
     assert!(event.read_only);
-    assert_eq!(calendar.search("ramadan first", 9).await.unwrap()[0].title, "First day of Ramadan");
+    assert_eq!(calendar.search("ramadan", 9).await.unwrap()[0].title, "Ramadan");
+
+    // Ramadan is there once, from its first day to its last, behind the rest.
+    let ramadan: Vec<_> = year.0.iter().filter(|i| i.title == "Ramadan").collect();
+    assert_eq!((ramadan.len(), ramadan[0].background, ramadan[0].start.as_str()), (1, true, "2026-02-19"));
+    let eid = year.0.iter().find(|i| i.title == "Eid-ul-Fitr").unwrap();
+    assert_eq!((eid.start.as_str(), eid.background), (ramadan[0].end.as_str(), false));
+    // Asked in the middle of it, it says where it began.
+    let middle = calendar.get_instances(midnight("2026-03-01"), midnight("2026-03-02"), &[]).await.unwrap();
+    assert_eq!((titles(&middle), middle.0[0].start.as_str()), (vec!["Ramadan"], "2026-02-19"));
+    // It gives a dot to its first day only.
+    assert_eq!(calendar.get_days("2026-02-19", "2026-02-19").await.unwrap()[0].1, 1);
+    assert_eq!(calendar.get_days("2026-02-20", "2026-03-10").await.unwrap(), []);
 
     // They take no time, and nobody can change them.
     assert_eq!(calendar.free_busy(midnight("2026-12-25"), midnight("2026-12-26")).await.unwrap(), []);

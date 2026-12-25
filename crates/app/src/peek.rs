@@ -38,6 +38,8 @@ impl Start {
 }
 
 fn popover(board: &Board, rect: Rect, child: &impl IsA<gtk::Widget>) -> gtk::Popover {
+    // Beside a bar as wide as the week there is no room.
+    let rect = Rect { w: rect.w.min(f64::from(board.width()) / 3.0), ..rect };
     let popover = gtk::Popover::builder().child(child).position(gtk::PositionType::Right).build();
     popover.set_parent(board);
     // Point into what can be seen: a day can be taller than the window.

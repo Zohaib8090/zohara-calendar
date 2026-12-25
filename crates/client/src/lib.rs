@@ -83,6 +83,8 @@ pub struct Instance {
     pub busy: bool,
     /// A holiday or a religious day. Nobody can change it.
     pub read_only: bool,
+    /// A long time, such as Ramadan, to draw behind the events in it.
+    pub background: bool,
 }
 
 /// Everything about an event, as it is on one of its days.
@@ -116,6 +118,7 @@ pub struct Event {
     pub busy: bool,
     pub private: bool,
     pub read_only: bool,
+    pub background: bool,
 }
 
 /// A new event, or what to change about one. What is left out stays as it is.
@@ -270,7 +273,8 @@ pub trait Calendar1 {
     /// second value is false when there was too much to show.
     fn get_instances(&self, start: i64, end: i64, calendars: &[&str]) -> Result<(Vec<Instance>, bool), Error>;
     fn get_event(&self, id: &str, occurrence: &str) -> Result<Event, Error>;
-    /// What is going on now and what comes next, in order.
+    /// What is going on now and what comes next, in order. What lies in the
+    /// background is there only until it has begun.
     fn get_next(&self, limit: u32) -> Result<Vec<Instance>, Error>;
     /// The days from `first` to `last` that have something on them, how much,
     /// and up to four of its colours: enough for the dots of a small month.

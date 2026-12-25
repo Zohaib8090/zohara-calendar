@@ -47,6 +47,8 @@ fn rules(name: &str) -> String {
     format!(
         ".{name}.fill {{ background-color: {color}; color: {on}; }}\n\
          .{name}.fill.over {{ background-color: mix({color}, @z_background, 0.55); color: @z_text; opacity: 1; }}\n\
+         .{name}.season {{ background-color: alpha({color}, 0.34); color: @z_text; }}\n\
+         .{name}.season-days {{ background-color: alpha({color}, 0.07); }}\n\
          .{name}.outline {{ box-shadow: inset 0 0 0 2px {color}; }}\n\
          .{name}.mark {{ background-color: {color}; }}\n\
          .{name}.mark.hollow {{ background-color: transparent; box-shadow: inset 0 0 0 2px {color}; }}\n\

@@ -195,6 +195,7 @@ impl State {
             status: "confirmed".into(),
             busy: false,
             read_only: true,
+            background: day.season,
         })
     }
 
@@ -265,6 +266,7 @@ impl State {
             busy: false,
             private: false,
             read_only: true,
+            background: day.season,
         })
     }
 }

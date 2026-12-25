@@ -75,12 +75,16 @@ pub fn usual_faiths(country: &str) -> Vec<Faith> {
     }
 }
 
-/// Where Easter follows the old calendar.
-fn is_orthodox(country: &str) -> bool {
-    matches!(
-        country,
-        "BY" | "CY" | "EG" | "ER" | "ET" | "GE" | "GR" | "MD" | "ME" | "MK" | "RO" | "BG" | "RS" | "RU" | "UA"
-    )
+/// The list with the days of a religion as a country keeps them.
+fn list_for(faith: Faith, country: &str) -> &'static str {
+    match (faith, country) {
+        (Faith::Christianity, "BG" | "CY" | "GR" | "RO" | "UA") => "orthodox",
+        (Faith::Christianity, "BY" | "GE" | "MD" | "ME" | "MK" | "RS" | "RU") => "julian",
+        (Faith::Christianity, "EG" | "ER" | "ET") => "oriental",
+        (Faith::Judaism, "IL") => "jewish-israel",
+        (Faith::Buddhism, "KH" | "LA" | "MM" | "TH") => "theravada",
+        _ => faith.name(),
+    }
 }
 
 /// How many days later than calculated a Hijri month usually begins, because
@@ -95,6 +99,7 @@ struct Line {
     faith: Option<Faith>,
     /// Worked out ahead of time; the moon or a government decides.
     estimated: bool,
+    season: bool,
     length: i64,
     dates: Vec<Date>,
 }
@@ -136,7 +141,7 @@ fn read_line(line: &'static str, years: &std::ops::RangeInclusive<i16>) -> Optio
         dates.extend(span.filter_map(|year| Date::new(year, month, day).ok()));
     }
     dates.sort_unstable();
-    Some(Line { name, faith: Faith::named(faith), estimated: moon == "?", length, dates })
+    Some(Line { name, faith: Faith::named(faith), estimated: moon == "?", season: moon == "season", length, dates })
 }
 
 /// Whose days to show.
@@ -156,6 +161,8 @@ pub struct Day {
     pub faith: Option<Faith>,
     pub first: Date,
     pub length: i64,
+    /// A long time, such as Ramadan, that other days lie in.
+    pub season: bool,
     pub notes: String,
     /// The calendar it is shown in.
     pub calendar: String,
@@ -178,19 +185,20 @@ impl Day {
     }
 }
 
-/// The days that every Muslim calendar has: month, day, name.
-const ISLAMIC: [(u8, u8, &str); 10] = [
-    (1, 1, "Islamic New Year"),
-    (1, 10, "Ashura"),
-    (3, 12, "Mawlid"),
-    (7, 27, "Isra and Miraj"),
-    (8, 15, "Shab-e-Barat"),
-    (9, 1, "First day of Ramadan"),
-    (9, 27, "Laylat al-Qadr"),
-    (10, 1, "Eid al-Fitr"),
-    (12, 9, "Day of Arafah"),
-    (12, 10, "Eid al-Adha"),
+/// The days that every Muslim calendar has: month, day, how many, name.
+/// Ramadan is as long as its month, and worked out apart.
+const ISLAMIC: [(u8, u8, i64, &str); 9] = [
+    (1, 1, 1, "Islamic New Year"),
+    (1, 10, 1, "Ashura"),
+    (3, 12, 1, "Mawlid"),
+    (7, 27, 1, "Isra and Miraj"),
+    (8, 15, 1, "Shab-e-Barat"),
+    (9, 27, 1, "Laylat al-Qadr"),
+    (10, 1, 3, "Eid al-Fitr"),
+    (12, 9, 1, "Day of Arafah"),
+    (12, 10, 4, "Eid al-Adha"),
 ];
+const RAMADAN: &str = "Ramadan";
 
 /// Whether two names mean the same feast, whatever a country calls it.
 fn feast(name: &str) -> Option<u8> {
@@ -204,7 +212,6 @@ fn feast(name: &str) -> Option<u8> {
         () if has(&["milad", "mawlid", "maulid", "mouloud", "prophet's birth", "birth of", "prophet muhammad"]) => 4,
         () if has(&["islamic new year", "hijri", "awal muharram", "muharram"]) => 5,
         () if has(&["isra", "miraj", "mi'raj"]) => 6,
-        () if has(&["first day of ramadan", "beginning of ramadan"]) => 7,
         () if has(&["christmas eve"]) => 20,
         () if has(&["christmas", "nativity of christ"]) => 21,
         () if has(&["easter monday"]) => 22,
@@ -237,8 +244,8 @@ const BY_THE_MOON: &str = "It can still move by a day, because the moon has to b
 
 /// The days that touch `from` to `to`, both included.
 pub fn between(choice: &Choice, from: Date, to: Date) -> Vec<Day> {
-    // Room for long feasts, and for months that begin later here.
-    let early = from.checked_sub(12.days()).unwrap_or(from);
+    // Room for the longest season, and for months that begin later here.
+    let early = from.checked_sub(100.days()).unwrap_or(from);
     let late = to.checked_add(3.days()).unwrap_or(to);
     let country = crate::place::name(&choice.country).unwrap_or("your country");
     let mut days: Vec<Day> = Vec::new();
@@ -246,7 +253,7 @@ pub fn between(choice: &Choice, from: Date, to: Date) -> Vec<Day> {
         // Those lists are calculated, and do not know how it is done here.
         let by_moon = line.estimated && line.faith == Some(Faith::Islam);
         for first in dates(line, early, late) {
-            let first = if by_moon { later(first, choice.moon) } else { first };
+            let first = if by_moon { by_our_moon(line, first, choice.moon) } else { first };
             let mut notes = format!("Public holiday in {country}.");
             if by_moon {
                 notes.push_str(&format!("\n{BY_THE_MOON}"));
@@ -255,46 +262,25 @@ pub fn between(choice: &Choice, from: Date, to: Date) -> Vec<Day> {
             }
             let shown = line.faith.filter(|faith| choice.faiths.contains(faith));
             let calendar = shown.map_or(HOLIDAYS_ID.to_owned(), Faith::id);
-            days.push(Day { name: line.name.into(), faith: line.faith, first, length: line.length, notes, calendar });
-        }
-    }
-    let mut add = |name: &str, faith: Faith, first: Date, length: i64, notes: &str| {
-        // The country's own name and dates win over the general ones.
-        let same = |day: &Day| {
-            let near = day.first.duration_until(first).as_hours().abs() <= 5 * 24;
-            near && day.faith == Some(faith) && feast(&day.name).is_some() && feast(&day.name) == feast(name)
-        };
-        if !days.iter().any(same) {
             days.push(Day {
-                name: name.into(),
-                faith: Some(faith),
+                name: line.name.into(),
+                faith: line.faith,
                 first,
-                length,
-                notes: notes.into(),
-                calendar: faith.id(),
+                length: line.length,
+                season: false,
+                notes,
+                calendar,
             });
         }
-    };
+    }
     for faith in &choice.faiths {
         if *faith == Faith::Islam {
-            let mut day = early;
-            while day <= late {
-                if let Some(hijri) = HijriDate::of(day, -choice.moon)
-                    && let Some((.., name)) = ISLAMIC.iter().find(|(m, d, _)| (*m, *d) == (hijri.month, hijri.day))
-                {
-                    let notes = format!("{} {} {}.\n{BY_THE_MOON}", hijri.day, hijri.month_name(), hijri.year);
-                    add(name, *faith, day, 1, &notes);
-                }
-                let Ok(next) = day.tomorrow() else { break };
-                day = next;
-            }
+            add_islamic(&mut days, choice.moon, early, late);
             continue;
         }
-        let orthodox = *faith == Faith::Christianity && is_orthodox(&choice.country);
-        let list = if orthodox { "orthodox" } else { faith.name() };
-        for line in lists().get(list).into_iter().flatten() {
+        for line in lists().get(list_for(*faith, &choice.country)).into_iter().flatten() {
             for first in dates(line, early, late) {
-                add(line.name, *faith, first, line.length, "");
+                add(&mut days, *faith, (line.name, first, line.length), line.season, "");
             }
         }
     }
@@ -302,6 +288,78 @@ pub fn between(choice: &Choice, from: Date, to: Date) -> Vec<Day> {
     days.retain(|day| wanted(day) && day.first <= to && day.end() > from);
     days.sort_by(|a, b| (a.first, -a.length, &a.name).cmp(&(b.first, -b.length, &b.name)));
     days
+}
+
+/// Adds a day of a religion that its country may have already. The country's
+/// own name and dates win over the general ones, except that a feast lasts
+/// longer than the one day that is a public holiday.
+fn add(days: &mut Vec<Day>, faith: Faith, (name, first, length): (&str, Date, i64), season: bool, notes: &str) {
+    let same = |day: &&mut Day| {
+        let near = day.first.duration_until(first).as_hours().abs() <= 5 * 24;
+        near && !day.season && day.faith == Some(faith) && feast(&day.name).is_some() && feast(&day.name) == feast(name)
+    };
+    if let Some(day) = days.iter_mut().filter(|_| !season).find(same) {
+        let to_end = day.first.duration_until(first).as_hours() / 24 + length;
+        if day.length < 3 && to_end > day.length {
+            let free = if day.length == 1 { "Only the first day is" } else { "Only the first 2 days are" };
+            day.notes = day.notes.replacen("Public holiday", &format!("{free} a public holiday"), 1);
+            day.length = to_end;
+        }
+        return;
+    }
+    let (name, notes, calendar) = (name.to_owned(), notes.to_owned(), faith.id());
+    days.push(Day { name, faith: Some(faith), first, length, season, notes, calendar });
+}
+
+/// The list was calculated with another table, which can be a day off. Two
+/// tables would leave a day between Ramadan and Eid, so ours counts.
+fn by_our_moon(line: &Line, first: Date, moon: i8) -> Date {
+    let usual = later(first, moon);
+    let day = match feast(line.name) {
+        Some(0) => (12, 9),
+        Some(1) => (10, 1),
+        Some(2) => (12, 10),
+        // Where two days are free, the first is the one before.
+        Some(3) => (1, if line.length == 2 { 9 } else { 10 }),
+        Some(4) => (3, 12),
+        Some(5) => (1, 1),
+        Some(6) => (7, 27),
+        _ => return usual,
+    };
+    let is_it = |date: &Date| HijriDate::of(*date, -moon).is_some_and(|h| (h.month, h.day) == day);
+    [0, 1, -1, 2, -2].into_iter().map(|by| later(usual, by)).find(is_it).unwrap_or(usual)
+}
+
+fn add_islamic(days: &mut Vec<Day>, moon: i8, from: Date, to: Date) {
+    let mut day = from;
+    while day <= to {
+        let Ok(next) = day.tomorrow() else { break };
+        if let Some(hijri) = HijriDate::of(day, -moon) {
+            let notes = || format!("{} {} {}.\n{BY_THE_MOON}", hijri.day, hijri.month_name(), hijri.year);
+            if let Some((.., length, name)) = ISLAMIC.iter().find(|(m, d, ..)| (*m, *d) == (hijri.month, hijri.day)) {
+                add(days, Faith::Islam, (name, day, *length), false, &notes());
+            }
+            if (hijri.month, hijri.day) == (9, 1) {
+                // Until the next month begins: 29 days or 30.
+                let ends = |length: &i64| {
+                    let after = day.checked_add(length.days()).ok().and_then(|day| HijriDate::of(day, -moon));
+                    after.is_none_or(|after| after.month != 9)
+                };
+                let mut length = (29..=30).find(ends).unwrap_or(30);
+                // Where the day of Eid has been announced, it ended there.
+                let announced = days.iter().filter(|d| feast(&d.name) == Some(1));
+                let announced = announced.map(|d| day.duration_until(d.first).as_hours() / 24);
+                let known = announced.into_iter().find(|length| (29..=31).contains(length));
+                length = known.unwrap_or(length);
+                // No month has 31 days, so it began later too.
+                let day = if length > 30 { next } else { day };
+                let length = length.min(30);
+                let month = format!("The month of Ramadan {}.\n{BY_THE_MOON}", hijri.year);
+                add(days, Faith::Islam, (RAMADAN, day, length), true, &month);
+            }
+        }
+        day = next;
+    }
 }
 
 fn dates(line: &Line, from: Date, to: Date) -> impl Iterator<Item = Date> + '_ {
@@ -339,7 +397,7 @@ mod tests {
         has("Iqbal Day", "2026-11-09");
         has("Independence Day", "2026-08-14");
         has("Pakistan Day", "2026-03-23");
-        has("First day of Ramadan", "2026-02-19");
+        has("Ramadan", "2026-02-19");
         let days = between(&pakistan(), date(2026, 12, 25), date(2026, 12, 25));
         assert_eq!((days.len(), days[0].color(), days[0].calendar.as_str()), (1, HOLIDAY_COLOR, "holidays"));
     }
@@ -404,5 +462,52 @@ mod tests {
     fn colours_can_be_told_apart() {
         let all: std::collections::HashSet<_> = Faith::ALL.iter().map(|faith| faith.color()).collect();
         assert_eq!(all.len(), Faith::ALL.len());
+    }
+
+    #[test]
+    fn what_lasts_longer_is_shown_whole() {
+        let span = |choice: &Choice, year: i16, name: &str| {
+            let days = between(choice, date(year, 1, 1), date(year, 12, 31));
+            let day = days.iter().find(|day| day.name == name && day.first.year() == year);
+            let day = day.unwrap_or_else(|| panic!("{name}: {days:?}"));
+            (day.first.to_string(), day.end().yesterday().unwrap().to_string(), day.season)
+        };
+        let is = |from: &str, to: &str, season| (from.to_owned(), to.to_owned(), season);
+        assert_eq!(span(&pakistan(), 2027, "Ramadan"), is("2027-02-09", "2027-03-09", true));
+        assert_eq!(span(&pakistan(), 2027, "Eid-ul-Fitr"), is("2027-03-10", "2027-03-12", false));
+        assert_eq!(span(&usual("IN"), 2026, "Diwali festival"), is("2026-11-06", "2026-11-11", true));
+        assert_eq!(span(&usual("IN"), 2026, "Navratri"), is("2026-10-11", "2026-10-19", true));
+        assert_eq!(span(&usual("GB"), 2027, "Lent"), is("2027-02-10", "2027-03-27", true));
+        assert_eq!(span(&usual("GB"), 2026, "Advent"), is("2026-11-29", "2026-12-24", true));
+        assert_eq!(span(&usual("GR"), 2026, "Great Lent"), is("2026-02-23", "2026-04-11", true));
+        // One day off, and a feast of a week.
+        assert_eq!(span(&usual("IL"), 2026, "Pesach"), is("2026-04-02", "2026-04-08", false));
+        assert_eq!(span(&usual("VN"), 2026, "Lunar New Year"), is("2026-02-17", "2026-02-20", false));
+        assert_eq!(span(&usual("TH"), 2026, "Vassa, the rains retreat"), is("2026-07-30", "2026-10-26", true));
+
+        // It is there on each of its days, and starts where it starts.
+        for day in [date(2027, 2, 9), date(2027, 2, 25), date(2027, 3, 9)] {
+            let found = between(&pakistan(), day, day);
+            assert!(found.iter().any(|d| d.name == "Ramadan" && d.first == date(2027, 2, 9)), "{day}");
+        }
+        let eid = between(&pakistan(), date(2027, 3, 10), date(2027, 3, 10));
+        assert!(!eid.iter().any(|day| day.season));
+    }
+
+    #[test]
+    fn ramadan_ends_where_eid_begins() {
+        for country in ["PK", "SA", "ID", "GB", "TR", "MA"] {
+            let choice = Choice { faiths: vec![Faith::Islam], ..usual(country) };
+            for year in 2026..=2040 {
+                for day in between(&choice, date(year, 1, 1), date(year, 12, 31)) {
+                    if day.name == RAMADAN {
+                        assert!((29..=30).contains(&day.length));
+                        let after = between(&choice, day.end(), day.end());
+                        let eid = after.iter().find(|d| feast(&d.name) == Some(1));
+                        assert!(eid.is_some_and(|eid| eid.length >= 2), "{country} {day:?}: {after:?}");
+                    }
+                }
+            }
+        }
     }
 }

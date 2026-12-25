@@ -102,10 +102,34 @@ impl Days {
 
         let all = w.items.borrow().clone();
         let prefs = w.prefs.borrow().clone();
-        let shown: Vec<Item> = all.iter().filter(|item| !self.strip || item.is_bar()).cloned().collect();
-        let pieces: Vec<_> = shape.rows.iter().map(|first| model::lanes(&shown, *first, columns)).collect();
+        // Ramadan and the like lie behind the days of a month, beside their
+        // numbers, and take no line from the events. Only when two of them
+        // meet does the second need one. Above the hours there is room.
+        let (mut seasons, shown): (Vec<Item>, Vec<Item>) = all
+            .iter()
+            .filter(|item| !self.strip || item.is_bar())
+            .cloned()
+            .partition(|item| !self.strip && item.instance.background);
+        // The one that began first keeps its place all the way.
+        seasons.sort_by_key(|item| item.start);
+        let split = |first: &Date| {
+            let (mut behind, mut shown): (Vec<model::Piece>, _) = (Vec::new(), shown.clone());
+            for (at, season) in seasons.iter().enumerate() {
+                for mut piece in model::lanes(std::slice::from_ref(season), *first, columns) {
+                    piece.item = at;
+                    let days = |p: &model::Piece| p.column..p.column + p.span;
+                    if behind.iter().any(|b| days(b).start < days(&piece).end && days(&piece).start < days(b).end) {
+                        shown.push(season.clone());
+                    } else {
+                        behind.push(piece);
+                    }
+                }
+            }
+            (behind, model::lanes(&shown, *first, columns), shown)
+        };
+        let weeks: Vec<_> = shape.rows.iter().map(split).collect();
         if self.strip {
-            let lanes = pieces.iter().flatten().map(|p| p.lane + 1).max().unwrap_or(0);
+            let lanes = weeks.iter().flat_map(|week| &week.1).map(|p| p.lane + 1).max().unwrap_or(0);
             // With more than five, the fifth line says how many are left.
             self.board.set_height((head + lanes.min(5) as f64 * lane + 5.0) as i32);
         } else {
@@ -129,7 +153,10 @@ impl Days {
                     Rect::new(0.0, cell.y, shape.gutter, cell.h)
                 });
             }
-            let pieces = &pieces[row];
+            let (behind, pieces, shown) = &weeks[row];
+            for piece in behind {
+                self.put_season(w, &shape, row, piece, &seasons[piece.item], now);
+            }
             let limits: Vec<usize> = (0..columns)
                 .map(|column| if model::hidden(pieces, column, fits) > 0 { fits - 1 } else { fits })
                 .collect();
@@ -137,7 +164,8 @@ impl Days {
                 let day = shape.day(row, column);
                 self.put_number(w, &shape, (row, column), day, month, now.date());
                 if prefs.hijri && !self.strip {
-                    self.put_hijri(&shape, (row, column), day, w.hijri_adjust());
+                    let named = behind.iter().any(|piece| piece.column == column);
+                    self.put_hijri(&shape, (row, column), day, w.hijri_adjust(), named);
                 }
             }
             let fit = |p: &&model::Piece| (p.column..p.column + p.span).all(|column| p.lane < limits[column]);
@@ -250,9 +278,40 @@ impl Days {
         });
     }
 
-    fn put_hijri(&self, shape: &Shape, (row, column): (usize, usize), day: Date, adjust: i8) {
+    /// A light band over the numbers of its days, and a hint of its colour
+    /// down to the bottom of them.
+    fn put_season(&self, w: &Rc<Window>, shape: &Shape, row: usize, piece: &model::Piece, item: &Item, now: DateTime) {
+        let (column, span) = (piece.column, piece.span);
+        let color = crate::colors::class(&item.instance.color);
+        let shade = gtk::Box::builder().css_classes(["season-days", &color]).can_target(false).build();
+        let whole = shape.clone();
+        self.board.put(&shade, move |w, h| {
+            let cell = whole.cell(row, column, w, h);
+            Rect::new(cell.x, cell.y, cell.w * span as f64, cell.h)
+        });
+        let band = chip::season(w, item, now);
+        let whole = shape.clone();
+        self.board.put(&band, move |w, h| {
+            let cell = whole.cell(row, column, w, h);
+            Rect::new(cell.x, cell.y, cell.w * span as f64, whole.head)
+        });
+        self.items.borrow_mut().push((band.upcast(), item.clone()));
+        // The name stands in its first day of the week, after the number.
+        let name = chip::label(chip::name(item), "season-name");
+        name.set_can_target(false);
+        let line = shape.head - 10.0;
+        let left = if shape.day(row, column).day() == 1 { line * 3.2 } else { line * 2.0 };
+        let right = if w.prefs.borrow().hijri { line * 1.8 } else { 4.0 };
+        let whole = shape.clone();
+        self.board.put(&name, move |w, h| {
+            let cell = whole.cell(row, column, w, h);
+            Rect::new(cell.x + left, cell.y + 3.0, (cell.w - left - right).max(1.0), whole.head - 6.0)
+        });
+    }
+
+    fn put_hijri(&self, shape: &Shape, (row, column): (usize, usize), day: Date, adjust: i8, short: bool) {
         let Some(hijri) = zohara_calendar_client::core::hijri::HijriDate::of(day, adjust) else { return };
-        let first = hijri.day == 1 || (row == 0 && column == 0);
+        let first = !short && (hijri.day == 1 || (row == 0 && column == 0));
         let text = if first { format!("{} {}", hijri.day, hijri.month_name()) } else { hijri.day.to_string() };
         let label = chip::label(&text, "hour");
         label.set_xalign(1.0);
@@ -373,6 +432,10 @@ impl Days {
                 match (drag.item, drag.to) {
                     (Some(item), None) => {
                         if let Some((board, rect)) = drag.widget.as_ref().and_then(chip::place_of) {
+                            // On the day that was clicked, not at the start of a long bar.
+                            let (left, right) = (rect.x.max(drag.rect.x), rect.x + rect.w);
+                            let w_here = (right.min(drag.rect.x + drag.rect.w) - left).max(1.0);
+                            let rect = Rect { x: left, w: w_here, ..rect };
                             peek::details(&w, &board, rect, &item);
                         }
                     }

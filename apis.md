@@ -100,8 +100,8 @@ The interface `os.zohara.Calendar1`.
 | --- | --- | --- |
 | `ListCalendars() → aa{sv}` | read | Calendars, those of holidays last |
 | `GetInstances(x start, x end, as calendars) → aa{sv}, b` | read | What happens in a window, repeats worked out. No calendars means all that are not hidden. The second value is false if there was too much to show |
-| `GetNext(u limit) → aa{sv}` | read | What is going on now and what comes next, in order, up to a year ahead |
-| `GetDays(s first, s last) → a(suas)` | read | The days that have something on them: the date, how much, and up to four of its colours. Made for the dots in a small month |
+| `GetNext(u limit) → aa{sv}` | read | What is going on now and what comes next, in order, up to a year ahead. What has `background` is there only until it begins, or Ramadan would be the next event for a month |
+| `GetDays(s first, s last) → a(suas)` | read | The days that have something on them: the date, how much, and up to four of its colours. Made for the dots in a small month. What has `background` counts on its first day only |
 | `GetEvent(s id, s occurrence) → a{sv}` | read | Everything about an event, on one of its days. An empty occurrence means the first |
 | `Search(s text, u limit) → aa{sv}` | read | Events with all the words in title, place or notes, and holidays by name, the next ones first |
 | `FreeBusy(x start, x end) → a(xx)` | busy | Times that are taken. Holidays take none |
@@ -144,7 +144,7 @@ A change has `revision` (`t`), `at` (`x`), `app`, `what`, and for deleted events
 | `SnoozeReminder(s id, s occurrence, u minutes)` | full | |
 | `DismissReminder(s id, s occurrence)` | full | |
 
-**Property:** `Version` (`s`), the version of the service, such as `0.3.0`.
+**Property:** `Version` (`s`), the version of the service, such as `0.3.1`.
 
 ### Repeating events
 
@@ -178,6 +178,19 @@ They come from the same calls as events, with no work for you: `GetInstances`, `
 
 A public holiday that belongs to a religion has the colour of that religion. The colours stay the same for everybody.
 
+**What lasts more than a day is one instance**, from its first day to its last. Eid, Passover or Lunar New Year have a
+`start` and an `end` like any event of several days. Long times that other days lie in have `background` set as well:
+
+| Religion | With `background` |
+| --- | --- |
+| Islam | Ramadan |
+| Christianity | Lent and Advent; for Orthodox countries, Great Lent and the Nativity Fast |
+| Hinduism | Navratri, Chaitra Navratri, the Ganesh festival and the Diwali festival |
+| Buddhism | Vassa, in Thailand, Laos, Cambodia and Myanmar |
+
+Draw those behind the days, as a light band in their colour, and not as one more event. `GetInstances` gives them for
+every window that they touch, once, with the real `start`, even when that is weeks before the window.
+
 They have `read_only` set and no `revision`. They can be hidden with `UpdateCalendar(id, {hidden: true})`. Any other change
 fails with `Invalid`.
 
@@ -208,10 +221,11 @@ with a wrong name is refused, not ignored.
 | `calendar` | `s` | Moves the whole event there |
 
 **An event you get** from `GetEvent` has these too, and `id`, `occurrence`, `revision` (`t`), `uid`, `all_day`, `changed`
-(this day differs from the others), `other_reminders` (`u`, reminders of kinds that only files can hold) and `read_only`.
+(this day differs from the others), `other_reminders` (`u`, reminders of kinds that only files can hold), `read_only`
+and `background`.
 
 **An instance** has `id`, `occurrence`, `calendar`, `revision`, `title`, `place`, `color`, `start`, `end`, `starts_at` and
-`ends_at` (`x`), `all_day`, `repeats`, `reminds`, `status`, `busy` and `read_only`.
+`ends_at` (`x`), `all_day`, `repeats`, `reminds`, `status`, `busy`, `read_only` and `background`.
 
 **A calendar** has `id`, `name`, `color`, `hidden`, `default`, `reminders` and `day_reminders` (`ai`, for new whole-day
 events, in minutes before midnight) and `read_only`. You can send all of these but `id` and `read_only`.
@@ -305,6 +319,7 @@ What a desktop needs, and the call for it:
 | In the desktop | Call |
 | --- | --- |
 | Dots under the days of the clock's month | `GetDays(first, last)` |
+| A band behind Ramadan and the like | `GetInstances` for the month, those with `background` |
 | The list for the day that was clicked | `GetInstances(start, end, [])` |
 | "Next: Dentist at 16:00", on the panel or the lock screen | `GetNext(5)`, and skip those with `read_only` or `all_day` |
 | A click on an event | `OpenEvent(id, occurrence)` |

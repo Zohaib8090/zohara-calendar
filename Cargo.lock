@@ -2100,7 +2100,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zohara-calendar-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "gtk4",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-calendar-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "jiff",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-calendar-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jiff",
  "serde",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-calendar-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "icu_calendar",
  "jiff",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-calendar-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-util",
  "jiff",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-calendar-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "zohara-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gtk4",
  "libadwaita",

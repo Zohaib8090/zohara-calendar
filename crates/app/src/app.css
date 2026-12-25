@@ -13,6 +13,9 @@ board { font-size: 0.86rem; }
 .event.from-before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .event.goes-on { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .event.over { opacity: 0.6; }
+.event.season { border-radius: 0; }
+.event.season.over { opacity: 1; }
+.season-name { font-size: 0.8rem; font-weight: 600; }
 .event.cancelled .name { text-decoration: line-through; }
 .event.outline { background-color: @z_background; color: @z_text; }
 .event.grid { border: 1px solid @z_background; }
