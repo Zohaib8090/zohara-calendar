@@ -265,6 +265,27 @@ impl Series {
         })
     }
 
+    /// The occurrence that `id` names, wherever it was moved to.
+    pub fn find_occurrence(&self, id: &When, viewer: &TimeZone) -> Option<Occurrence<'_>> {
+        if !self.master.repeats() && self.changed.is_empty() {
+            // An event that happens once goes by its own start.
+            let id = self
+                .master
+                .original_start
+                .clone()
+                .filter(|own| names(id, own))
+                .or_else(|| names(id, &self.master.start).then(|| self.master.start.clone()))?;
+            return occurrence(&self.master, id, self.master.start.clone(), &self.master.ending, viewer);
+        }
+        if let Some(at) = self.change_at(id) {
+            return changed_occurrence(&self.changed[at], viewer).filter(|o| !self.is_skipped(&o.id));
+        }
+        let (start, by_rule) = self.find_visible(id).ok()?;
+        let extra = self.master.extra.iter().find(|extra| !by_rule && names(&extra.start, &start));
+        let ending = extra.and_then(|extra| extra.ending.as_ref()).unwrap_or(&self.master.ending);
+        occurrence(&self.master, start.clone(), start, ending, viewer)
+    }
+
     fn find_visible(&self, id: &When) -> Result<(When, bool), EditError> {
         self.find(id).filter(|(at, _)| !self.is_skipped(at)).ok_or(EditError::NoSuchOccurrence)
     }
@@ -513,6 +534,44 @@ impl Series {
             ControlFlow::Break(())
         });
         visible
+    }
+
+    /// The first and last moments this can touch, for finding it again in a
+    /// database. They are a little generous, because whole days and wall times
+    /// happen at another moment for each person. `None` as the end means that
+    /// it never ends, or not soon enough to work out.
+    pub fn bounds(&self) -> (Timestamp, Option<Timestamp>) {
+        let viewer = TimeZone::UTC;
+        let day = SignedDuration::from_hours(26);
+        let all = || std::iter::once(&self.master).chain(&self.changed);
+        let extras = self.master.extra.iter().map(|extra| &extra.start);
+        let starts = || all().map(|event| &event.start).chain(extras.clone()).filter_map(|at| at.instant(&viewer));
+        let first = starts().min().unwrap_or(Timestamp::MIN);
+        let length = all().map(|event| event.at_most_seconds(&viewer)).max().unwrap_or(0);
+        let mut last = starts().max();
+        if let Some(rule) = &self.master.rule {
+            let until = match rule.end {
+                RuleEnd::Never => None,
+                RuleEnd::After(_) => self.last_by_count(rule, &mut Budget::new(100_000)).flatten(),
+                _ => rule.latest(),
+            };
+            last = last
+                .zip(until.and_then(|wall| self.master.start.at_wall(wall).instant(&viewer)))
+                .map(|(a, b)| a.max(b));
+        }
+        let last = last.and_then(|last| last.checked_add(day + SignedDuration::from_secs(length)).ok());
+        (first.checked_sub(day).unwrap_or(Timestamp::MIN), last)
+    }
+
+    /// How far from the event its furthest reminder goes off, in seconds.
+    /// `None` without reminders. One at a fixed moment can be anywhere.
+    pub fn reminder_reach(&self) -> Option<i64> {
+        let all = std::iter::once(&self.master).chain(&self.changed).flat_map(|event| &event.reminders);
+        all.map(|reminder| match reminder.trigger {
+            Trigger::Start(span) | Trigger::End(span) => span.at_most_seconds(),
+            Trigger::At(_) => 100 * 366 * 86_400,
+        })
+        .max()
     }
 
     /// The reminders that go off inside the window, in order. Cancelled

@@ -1,0 +1,23 @@
+[package]
+name = "zohara-calendar-cli"
+description = "The zohara-calendar command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zohara-calendar"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+jiff.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+zbus.workspace = true
+zohara-calendar-client.workspace = true
+zohara-calendar-core.workspace = true
+
+[lints]
+workspace = true

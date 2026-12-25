@@ -14,7 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev dbus
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo test --locked --release --test speed -- --ignored --nocapture
+      - run: cargo test --locked --release -- --ignored --nocapture

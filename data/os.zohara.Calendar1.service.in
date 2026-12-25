@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=os.zohara.Calendar1
+Exec=@bindir@/zohara-calendar-service
+SystemdService=zohara-calendar.service

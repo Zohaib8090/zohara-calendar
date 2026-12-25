@@ -1,0 +1,28 @@
+[package]
+name = "zohara-calendar-service"
+description = "Owns the events of Zohara Calendar, offers them to apps and reminds the person"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zohara-calendar-service"
+path = "src/main.rs"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+jiff.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+zbus.workspace = true
+zohara-calendar-client.workspace = true
+zohara-calendar-core.workspace = true
+zohara-calendar-store.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[Unit]
+Description=Zohara Calendar: events, reminders and the calendar API
+
+[Service]
+Type=dbus
+BusName=os.zohara.Calendar1
+ExecStart=@bindir@/zohara-calendar-service
+Restart=on-failure
+RestartSec=2
+# It reads and writes its own folder and talks to the desktop. Nothing else.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+# Not graphical-session.target: the Zohara session does not start that one.
+WantedBy=default.target

@@ -223,3 +223,23 @@ fn a_view_that_is_too_small_keeps_the_earliest() {
     assert_eq!((all.len(), view.complete), (3000, false));
     assert_eq!(view.occurrences.iter().map(|o| o.starts_at).collect::<Vec<_>>(), all[..100]);
 }
+
+#[test]
+fn bounds_hold_everything_that_happens() {
+    for (start, rule, ends) in [
+        ("2026-01-05T09:00 Asia/Karachi", "FREQ=DAILY", false),
+        ("2026-01-05T09:00 Asia/Karachi", "FREQ=DAILY;COUNT=20", true),
+        ("2026-01-05T23:30", "FREQ=WEEKLY;UNTIL=20260301T000000Z", true),
+        ("2026-01-05", "FREQ=MONTHLY;UNTIL=20260801", true),
+    ] {
+        let series = repeating(start, rule);
+        let (first, last) = series.bounds();
+        assert_eq!(last.is_some(), ends, "{rule}");
+        for viewer in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
+            let window = days("2025-12-01", "2027-12-31", &zone(viewer));
+            for o in series.occurrences(&window, &mut Budget::new(100_000)) {
+                assert!(o.starts_at >= first && last.is_none_or(|last| o.ends_at <= last), "{rule} {viewer}");
+            }
+        }
+    }
+}

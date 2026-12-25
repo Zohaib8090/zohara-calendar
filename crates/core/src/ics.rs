@@ -228,7 +228,7 @@ impl CalendarFile {
             if let Some(name) = name
                 && let Some(rules) = zone_rules(zone)
             {
-                zones.insert(name.to_owned(), Zone::from_rules(name, rules));
+                zones.insert(name.to_owned(), Zone::from_rules(name, rules, zone.clone()));
             }
         }
         let mut order: Vec<String> = Vec::new();
@@ -311,7 +311,8 @@ impl CalendarFile {
         for (name, (zone, first)) in self.zones_used() {
             let has_it = |z: &Component| z.line("TZID").is_some_and(|line| line.value() == name);
             if !self.zones.iter().any(has_it) {
-                root.items.push(Item::Component(zone_component(&zone, first)));
+                let block = zone.spelled_out().cloned();
+                root.items.push(Item::Component(block.unwrap_or_else(|| zone_component(&zone, first))));
             }
         }
         for series in &self.series {
@@ -323,6 +324,17 @@ impl CalendarFile {
         let mut out = String::new();
         root.write(&mut out);
         out
+    }
+
+    /// A property of the file itself, such as `X-WR-CALDESC`.
+    pub fn property(&self, name: &str) -> Option<String> {
+        self.lines.iter().find(|line| line.name() == name).map(|line| unescape(line.value()))
+    }
+
+    /// Sets a property of the file itself. `name` has to be a plain word.
+    pub fn set_property(&mut self, name: &str, value: &str) {
+        self.lines.retain(|line| line.name() != name);
+        self.lines.push(Line::text(name, value));
     }
 
     /// Every named zone in use, with the first year it is needed for.
@@ -347,6 +359,29 @@ impl CalendarFile {
         }
         used
     }
+}
+
+/// One series as text, for keeping in a database. Zones that every system
+/// knows are named and not spelled out, which makes this much shorter than a
+/// file for other programs.
+pub fn series_to_text(series: &Series) -> String {
+    let mut root = Component::new("VCALENDAR");
+    let file = CalendarFile::new("", vec![series.clone()]);
+    for (zone, _) in file.zones_used().into_values() {
+        root.items.extend(zone.spelled_out().cloned().map(Item::Component));
+    }
+    for event in std::iter::once(series.event()).chain(series.changed()) {
+        root.items.push(Item::Component(event.to_component()));
+    }
+    let mut out = String::new();
+    root.write(&mut out);
+    out
+}
+
+/// Reads back what [`series_to_text`] wrote.
+pub fn series_from_text(text: &str) -> Option<Series> {
+    let mut file = CalendarFile::read(text.as_bytes(), &Limits::default()).ok()?;
+    if file.series.len() == 1 { file.series.pop() } else { None }
 }
 
 fn close(block: Component, open: &mut [Component], roots: &mut Vec<Component>) {

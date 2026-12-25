@@ -13,6 +13,7 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp, ToSpan};
 
+use crate::component::Component;
 use crate::span::Span;
 use crate::windows_zones;
 
@@ -28,11 +29,13 @@ const YEARS: std::ops::RangeInclusive<i16> = 1..=9990;
 pub struct Zone {
     name: Arc<str>,
     rules: TimeZone,
+    /// The zone as the file spelled it out, when only the file knows it.
+    spelled_out: Option<Arc<Component>>,
 }
 
 impl Zone {
     pub fn utc() -> Self {
-        Zone { name: "UTC".into(), rules: TimeZone::UTC }
+        Zone { name: "UTC".into(), rules: TimeZone::UTC, spelled_out: None }
     }
 
     /// Finds a zone by any of the names calendars use for it.
@@ -46,12 +49,22 @@ impl Zone {
         } else {
             lookup(clean).or_else(|| windows_zones::iana(clean).and_then(lookup)).or_else(|| lookup_path_tail(clean))?
         };
-        Some(Zone { name: clean.into(), rules })
+        Some(Zone { name: clean.into(), rules, spelled_out: None })
     }
 
     /// A zone whose rules were spelled out in the file itself.
-    pub(crate) fn from_rules(name: &str, rules: TimeZone) -> Self {
-        Zone { name: name.into(), rules }
+    pub(crate) fn from_rules(name: &str, rules: TimeZone, block: Component) -> Self {
+        Zone { name: name.into(), rules, spelled_out: Some(Arc::new(block)) }
+    }
+
+    pub(crate) fn spelled_out(&self) -> Option<&Component> {
+        self.spelled_out.as_deref()
+    }
+
+    /// Whether the system knows this zone by its name, so that the name alone
+    /// is enough for another program to find it again.
+    pub fn is_well_known(&self) -> bool {
+        self.spelled_out.is_none()
     }
 
     /// The name as written in the file or picked by the person.
@@ -331,6 +344,14 @@ impl Window {
         let start = |date: Date| instant_in(&viewer, date.to_datetime(Time::midnight()));
         let (from, to) = (start(first)?, start(last.tomorrow().ok()?)?);
         Some(Window::new(from, to, viewer))
+    }
+
+    pub fn from(&self) -> Timestamp {
+        self.from
+    }
+
+    pub fn to(&self) -> Timestamp {
+        self.to
     }
 
     pub fn viewer(&self) -> &TimeZone {

@@ -280,3 +280,28 @@ fn an_ignored_time_does_not_come_back_with_a_change() {
     let back = read(&file.write());
     assert_eq!(starts(&back.series[0], "2026-01-01", "2026-01-31"), ["2026-01-05T09:00"]);
 }
+
+#[test]
+fn a_series_kept_as_text_comes_back_whole() {
+    let file = file(STRANGE);
+    let text = ics::series_to_text(&file.series[0]);
+    assert!(!text.contains("VTIMEZONE"));
+    assert_eq!(ics::series_from_text(&text).as_ref(), Some(&file.series[0]));
+    // A zone that only its file knows goes along.
+    let office = common::file(
+        "BEGIN:VTIMEZONE\nTZID:Office\nBEGIN:STANDARD\nDTSTART:16010101T000000\nTZOFFSETTO:+0330\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:a\nDTSTART;TZID=Office:20260105T090000\nEND:VEVENT",
+    );
+    let back = ics::series_from_text(&ics::series_to_text(&office.series[0])).unwrap();
+    assert_eq!(back.event().start.instant(&karachi()).unwrap().to_string(), "2026-01-05T05:30:00Z");
+    let sent = CalendarFile::new("", vec![back]).write();
+    assert!(sent.contains("TZOFFSETTO:+0330"));
+}
+
+#[test]
+fn file_properties_can_be_set() {
+    let mut file = CalendarFile::new("Mine", Vec::new());
+    file.set_property("X-ZOHARA-ID", "a,b");
+    file.set_property("X-ZOHARA-ID", "c;d");
+    let back = read(&file.write());
+    assert_eq!(back.property("X-ZOHARA-ID").as_deref(), Some("c;d"));
+}

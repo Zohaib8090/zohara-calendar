@@ -1,0 +1,19 @@
+[package]
+name = "zohara-calendar-store"
+description = "Keeps the events of Zohara Calendar in one file, with undo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zohara-calendar-core.workspace = true
+
+[lints]
+workspace = true

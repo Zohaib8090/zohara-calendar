@@ -2,8 +2,15 @@
 
 The calendar for Zohara OS: one service that owns the events, an API that any app can use, and an app.
 
-**What exists today is the core only** (`crates/core`): the rules of a calendar, with no window, no storage and no
-service yet. Nothing here is installed on Zohara OS.
+| Part | What it is |
+| --- | --- |
+| `crates/core` | The rules of a calendar: events, repeats, time zones, `.ics` files. Does no input or output |
+| `crates/store` | One SQLite file with every event, and undo for every change |
+| `crates/service` | Owns the store, offers the API on D-Bus, shows reminders, makes a daily copy |
+| `crates/client` | The API for Rust programs |
+| `crates/cli` | The `zohara-calendar` command |
+
+Any app can use the calendar. [docs/API.md](docs/API.md) lists every call.
 
 ## What the core does
 
@@ -29,11 +36,12 @@ service yet. Nothing here is installed on Zohara OS.
 
 ```sh
 cargo test
-cargo test --release --test speed -- --ignored --nocapture
+cargo test --release -- --ignored --nocapture
 ```
 
-The first command includes thousands of random rules that are worked out twice, here and by the separate
-[`rrule`](https://crates.io/crates/rrule) library, and compared. The second checks 50,000 events and files made to do harm.
+They need `dbus-daemon` and the SQLite headers. The first command includes thousands of random rules that are worked out twice, here and by the separate
+[`rrule`](https://crates.io/crates/rrule) library, and compared. It also starts the real service on a
+bus of its own and uses it the way another app would. The second checks 50,000 events and files made to do harm.
 
 ## License
 

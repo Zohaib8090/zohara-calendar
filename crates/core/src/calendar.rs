@@ -60,62 +60,14 @@ impl Calendar {
     /// Everything that happens in the window, in order. When there is more
     /// than `limit`, the earliest are kept.
     pub fn view(&self, window: &Window, limit: usize) -> View<'_> {
-        let key = |o: &Occurrence<'_>| (o.starts_at, o.ends_at);
-        let (occurrences, complete) =
-            self.earliest(window, limit, key, |series, window, budget, out| series.collect(window, budget, out));
-        View { occurrences, complete }
+        let (found, complete) = occurrences_of(&self.series, window, limit);
+        View { occurrences: found.into_iter().map(|(_, occurrence)| occurrence).collect(), complete }
     }
 
     /// The reminders that go off in the window, in order. When there are more
     /// than `limit`, the earliest are kept.
     pub fn due(&self, window: &Window, limit: usize) -> Vec<Due<'_>> {
-        let key = |due: &Due<'_>| (due.at, due.occurrence.starts_at);
-        self.earliest(window, limit, key, |series, window, budget, out| out.extend(series.due(window, budget))).0
-    }
-
-    /// Gathers from every series without ever holding much more than `limit`.
-    fn earliest<'a, T>(
-        &'a self,
-        window: &Window,
-        limit: usize,
-        key: impl Fn(&T) -> (Timestamp, Timestamp),
-        mut gather: impl FnMut(&'a Series, &Window, &mut Budget, &mut Vec<T>),
-    ) -> (Vec<T>, bool) {
-        let (mut window, mut found, mut fits) = (window.clone(), Vec::new(), true);
-        let complete = self.each(|series, budget| {
-            gather(series, &window, budget, &mut found);
-            if found.len() > limit.saturating_mul(2).max(1000) {
-                found.sort_by_key(&key);
-                found.truncate(limit);
-                fits = false;
-                // Nothing later than the last one kept can still get in.
-                if let Some(last) = found.last() {
-                    let just_after = key(last).0.checked_add(SignedDuration::from_nanos(1));
-                    window.to = just_after.unwrap_or(window.to).clamp(window.from, window.to);
-                }
-            }
-            true
-        });
-        found.sort_by_key(key);
-        fits &= found.len() <= limit;
-        found.truncate(limit);
-        (found, complete && fits)
-    }
-
-    /// Asks every series in turn, sharing one budget between them.
-    fn each<'a>(&'a self, mut ask: impl FnMut(&'a Series, &mut Budget) -> bool) -> bool {
-        let (mut left, mut complete) = (STEPS, true);
-        for series in &self.series {
-            let share = left.clamp(STEPS_AT_LEAST, STEPS_PER_SERIES);
-            let mut budget = Budget::new(share);
-            let go_on = ask(series, &mut budget);
-            complete &= !budget.is_spent();
-            left = left.saturating_sub(share - budget.left());
-            if !go_on {
-                return false;
-            }
-        }
-        complete
+        reminders_of(&self.series, window, limit).into_iter().map(|(_, due)| due).collect()
     }
 
     /// Whether any event other than `except` takes up time in the window.
@@ -123,7 +75,7 @@ impl Calendar {
         use crate::event::{Availability, Status};
         let mut found = Vec::new();
         let mut busy = false;
-        self.each(|series, budget| {
+        each(&self.series, |_, series, budget| {
             found.clear();
             series.collect(window, budget, &mut found);
             busy = found.iter().any(|o| {
@@ -137,6 +89,88 @@ impl Calendar {
         });
         busy
     }
+}
+
+/// Everything that happens in the window in any of the series, in order, each
+/// with the place of its series in the list. False when there was more than
+/// could be worked out or shown.
+pub fn occurrences_of<'a>(
+    series: impl IntoIterator<Item = &'a Series>,
+    window: &Window,
+    limit: usize,
+) -> (Vec<(usize, Occurrence<'a>)>, bool) {
+    let mut one = Vec::new();
+    earliest(
+        series,
+        window,
+        limit,
+        |(_, o): &(usize, Occurrence<'_>)| (o.starts_at, o.ends_at),
+        |at, series, window, budget, out| {
+            series.collect(window, budget, &mut one);
+            out.extend(one.drain(..).map(|occurrence| (at, occurrence)));
+        },
+    )
+}
+
+/// The reminders that go off in the window, like [`occurrences_of`].
+pub fn reminders_of<'a>(
+    series: impl IntoIterator<Item = &'a Series>,
+    window: &Window,
+    limit: usize,
+) -> Vec<(usize, Due<'a>)> {
+    let key = |(_, due): &(usize, Due<'_>)| (due.at, due.occurrence.starts_at);
+    let gather = |at, series: &'a Series, window: &Window, budget: &mut Budget, out: &mut Vec<_>| {
+        out.extend(series.due(window, budget).into_iter().map(|due| (at, due)));
+    };
+    earliest(series, window, limit, key, gather).0
+}
+
+/// Gathers from every series without ever holding much more than `limit`.
+fn earliest<'a, T>(
+    series: impl IntoIterator<Item = &'a Series>,
+    window: &Window,
+    limit: usize,
+    key: impl Fn(&T) -> (Timestamp, Timestamp),
+    mut gather: impl FnMut(usize, &'a Series, &Window, &mut Budget, &mut Vec<T>),
+) -> (Vec<T>, bool) {
+    let (mut window, mut found, mut fits) = (window.clone(), Vec::new(), true);
+    let complete = each(series, |at, series, budget| {
+        gather(at, series, &window, budget, &mut found);
+        if found.len() > limit.saturating_mul(2).max(1000) {
+            found.sort_by_key(&key);
+            found.truncate(limit);
+            fits = false;
+            // Nothing later than the last one kept can still get in.
+            if let Some(last) = found.last() {
+                let just_after = key(last).0.checked_add(SignedDuration::from_nanos(1));
+                window.to = just_after.unwrap_or(window.to).clamp(window.from, window.to);
+            }
+        }
+        true
+    });
+    found.sort_by_key(key);
+    fits &= found.len() <= limit;
+    found.truncate(limit);
+    (found, complete && fits)
+}
+
+/// Asks every series in turn, sharing one budget between them.
+fn each<'a>(
+    series: impl IntoIterator<Item = &'a Series>,
+    mut ask: impl FnMut(usize, &'a Series, &mut Budget) -> bool,
+) -> bool {
+    let (mut left, mut complete) = (STEPS, true);
+    for (at, series) in series.into_iter().enumerate() {
+        let share = left.clamp(STEPS_AT_LEAST, STEPS_PER_SERIES);
+        let mut budget = Budget::new(share);
+        let go_on = ask(at, series, &mut budget);
+        complete &= !budget.is_spent();
+        left = left.saturating_sub(share - budget.left());
+        if !go_on {
+            return false;
+        }
+    }
+    complete
 }
 
 impl Occurrence<'_> {
