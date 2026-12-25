@@ -9,13 +9,122 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Not the newest system: what is built here also has to start on others.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev dbus
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev dbus libgtk-4-dev libadwaita-1-dev shellcheck
+      - run: shellcheck install.sh scripts/*.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo test --locked --release -- --ignored --nocapture
+
+  speed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: cargo test --locked --release -p zohara-calendar-core -p zohara-calendar-store -- --ignored --nocapture
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libgtk-4-dev libadwaita-1-dev
+      - run: scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/zohara-calendar-x86_64.tar.gz*
+
+  # A clean Arch system without systemd, with the newest GTK.
+  arch:
+    needs: package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - run: scripts/arch-setup.sh
+      - run: scripts/arch-try.sh "cat $PWD/install.sh | bash" "file://$PWD/dist"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arch-pictures
+          path: /tmp/shots
+
+  # A system with systemd, as on a real computer.
+  systemd:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libadwaita-1-0 xvfb xdotool imagemagick dbus-user-session fonts-inter desktop-file-utils
+          sudo loginctl enable-linger "$USER"
+      - run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+          export DISPLAY=:9 GSK_RENDERER=cairo ZOHARA_CALENDAR_FROM="file://$PWD/dist"
+          Xvfb :9 -screen 0 1240x800x24 & sleep 1
+          dbus-update-activation-environment --systemd DISPLAY GSK_RENDERER
+          mkdir -p /tmp/shots
+          cat install.sh | bash
+          systemctl --user is-active zohara-calendar.service
+          systemctl --user is-enabled zohara-calendar.service
+          scripts/try-install.sh "cat $PWD/install.sh | bash" /tmp/shots
+          if systemctl --user is-active zohara-calendar.service; then echo "it still runs"; exit 1; fi
+
+  # The test version that install.sh downloads. Only from this one branch.
+  publish:
+    if: github.ref == 'refs/heads/calendar-app' && github.event_name == 'push'
+    needs: [test, speed, arch, systemd]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - run: |
+          if gh release view calendar-test >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/calendar-test" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release upload calendar-test dist/* --clobber
+          else
+            gh release create calendar-test dist/* --prerelease --target "$GITHUB_SHA" --title "Test version" \
+              --notes "The newest test build. The README says how to install it."
+          fi
+
+  # The very line from the README, on a system that has never seen it.
+  readme:
+    needs: publish
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/arch-setup.sh
+      - run: |
+          line="$(grep -m1 '^curl .*install.sh | bash$' README.md)"
+          echo "$line"
+          scripts/arch-try.sh "$line"

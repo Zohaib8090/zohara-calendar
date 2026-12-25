@@ -1,6 +1,29 @@
 # Zohara Calendar
 
-The calendar for Zohara OS: one service that owns the events, an API that any app can use, and an app.
+A calendar for Zohara OS. Month, week, day and agenda, repeating events, reminders, search, Hijri dates and `.ics` files.
+Your events stay on your computer, with no account.
+
+![A month in the dark theme](docs/images/month-dark.png)
+![A week in the light theme](docs/images/week-light.png)
+
+This is a **test version**. Google, Outlook and Nextcloud sync are not in it yet.
+
+## Try it
+
+On Zohara OS, or any up-to-date Arch system, in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Zohaib8090/zohara-calendar/calendar-app/install.sh | bash
+```
+
+It needs no password and installs only into your home folder. Then open **Calendar** from the start menu. The same line
+updates it. To remove it, and keep your events:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Zohaib8090/zohara-calendar/calendar-app/install.sh | bash -s -- --uninstall
+```
+
+## What is in here
 
 | Part | What it is |
 | --- | --- |
@@ -9,6 +32,8 @@ The calendar for Zohara OS: one service that owns the events, an API that any ap
 | `crates/service` | Owns the store, offers the API on D-Bus, shows reminders, makes a daily copy |
 | `crates/client` | The API for Rust programs |
 | `crates/cli` | The `zohara-calendar` command |
+| `crates/app` | The window |
+| `crates/ui` | The look that all apps of Zohara OS share: colours, sizes and basic parts |
 
 Any app can use the calendar. [docs/API.md](docs/API.md) lists every call.
 
@@ -39,7 +64,7 @@ cargo test
 cargo test --release -- --ignored --nocapture
 ```
 
-They need `dbus-daemon` and the SQLite headers. The first command includes thousands of random rules that are worked out twice, here and by the separate
+They need `dbus-daemon` and the headers of SQLite, GTK 4 and libadwaita. The first command includes thousands of random rules that are worked out twice, here and by the separate
 [`rrule`](https://crates.io/crates/rrule) library, and compared. It also starts the real service on a
 bus of its own and uses it the way another app would. The second checks 50,000 events and files made to do harm.
 

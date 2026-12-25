@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Comment=Your events, reminders and plans
+Exec=@bindir@/zohara-calendar-app %U
+Icon=os.zohara.Calendar
+Terminal=false
+Categories=Office;Calendar;
+Keywords=calendar;events;schedule;reminder;appointment;hijri;ics;
+MimeType=text/calendar;
+StartupNotify=true
+StartupWMClass=os.zohara.Calendar

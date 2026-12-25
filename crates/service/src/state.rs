@@ -343,13 +343,21 @@ impl State {
         Ok(entry)
     }
 
+    /// A colour that no calendar has yet, so that they can be told apart.
+    fn free_color(&self) -> Result<&'static str> {
+        const COLORS: [&str; 6] = ["#4c8dff", "#5fbf6a", "#e0a84b", "#f0806a", "#a98bf0", "#3fb8af"];
+        let calendars = self.store.calendars().map_err(failure)?;
+        let used = |color: &&str| calendars.iter().filter(|c| c.color.eq_ignore_ascii_case(color)).count();
+        Ok(COLORS.into_iter().min_by_key(used).unwrap_or(COLORS[0]))
+    }
+
     pub fn put_calendar(&mut self, app: &str, id: Option<&str>, changes: &CalendarChanges) -> Result<(String, u64)> {
         let mut calendar = match id {
             Some(id) => self.store.calendar(id).map_err(failure)?,
             None if self.store.calendars().map_err(failure)?.len() >= MAX_CALENDARS => {
                 return Err(invalid("there are too many calendars"));
             }
-            None => Calendar::new("", "#4c8dff"),
+            None => Calendar::new("", self.free_color()?),
         };
         if let Some(name) = &changes.name {
             calendar.name = name.trim().chars().filter(|c| !c.is_control()).take(100).collect();

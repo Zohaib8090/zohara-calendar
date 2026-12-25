@@ -121,8 +121,8 @@ struct Add {
 enum Calendars {
     Add {
         name: String,
-        #[arg(long, default_value = "#4c8dff")]
-        color: String,
+        #[arg(long)]
+        color: Option<String>,
     },
     Rename {
         calendar: String,
@@ -351,7 +351,7 @@ async fn calendars(
             }
         }
         Some(Calendars::Add { name, color }) => {
-            calendar.create_calendar(&CalendarChanges { name: Some(name), color: Some(color), ..change() }).await?;
+            calendar.create_calendar(&CalendarChanges { name: Some(name), color, ..change() }).await?;
         }
         Some(Calendars::Rename { calendar: old, name }) => {
             let id = find(calendar, &old).await?.id;

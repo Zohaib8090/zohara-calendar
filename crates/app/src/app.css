@@ -1,0 +1,66 @@
+/* Only what a calendar needs beyond the shared look. */
+
+board { font-size: 0.86rem; }
+.numbers, .hour, .when { font-feature-settings: "tnum"; }
+
+/* Events: flat blocks in the colour of their calendar. */
+.event { border-radius: 6px; padding: 1px 6px; font-size: 0.86rem; }
+.event.tall { padding: 4px 7px; }
+.event .name { font-weight: 600; }
+.event.line { padding: 1px 4px; }
+.event.line .name { font-weight: 500; }
+.event.line:hover { background-color: alpha(@z_text, 0.08); }
+.event.from-before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.event.goes-on { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.event.over { opacity: 0.6; }
+.event.cancelled .name { text-decoration: line-through; }
+.event.outline { background-color: @z_background; color: @z_text; }
+.event.grid { border: 1px solid @z_background; }
+.event.moving { opacity: 0.35; }
+.event:focus-visible { outline: 2px solid @z_text; outline-offset: 1px; }
+.mark { border-radius: 2px; }
+
+.ghost { border-radius: 6px; background-color: alpha(@z_accent, 0.28); box-shadow: inset 0 0 0 2px @z_accent; padding: 2px 6px; font-weight: 600; }
+
+.daynames { font-size: 0.86rem; font-weight: 600; padding: 4px 0; color: alpha(@z_text, 0.68); }
+.daynumber { min-height: 0; min-width: 0; padding: 1px 6px; font-weight: 600; font-size: 0.86rem; }
+.daynumber.outside { color: alpha(@z_text, 0.62); font-weight: 400; }
+.daynumber.today { background-color: @z_accent; color: @z_on_accent; }
+.daynumber.chosen { box-shadow: inset 0 0 0 2px alpha(@z_text, 0.5); }
+.dayhead { font-size: 1rem; padding: 2px 8px; }
+.more { min-height: 0; padding: 0 5px; font-size: 0.8rem; font-weight: 600; color: alpha(@z_text, 0.75); }
+.hour { font-size: 0.8rem; color: alpha(@z_text, 0.68); }
+.now { background-color: @z_accent; }
+.now-time { font-size: 0.8rem; font-weight: 700; color: @accent_color; background-color: @z_background; }
+
+.mini button { min-width: 0; min-height: 28px; padding: 0; font-size: 0.86rem; font-weight: 500; border-radius: 6px; }
+.mini button.outside { color: alpha(@z_text, 0.55); font-weight: 400; }
+.mini button.today { background-color: @z_accent; color: @z_on_accent; font-weight: 700; }
+.mini button.chosen:not(.today) { background-color: alpha(@z_text, 0.14); }
+.mini .names { font-size: 0.8rem; color: alpha(@z_text, 0.68); }
+
+.calendars row, .calendars { background: transparent; }
+.calendars checkbutton { padding: 6px 8px; border-radius: 8px; }
+.calendars checkbutton:hover { background-color: alpha(@z_text, 0.06); }
+.calendars check { border-radius: 4px; border: none; background-color: transparent; }
+
+.swatch { min-width: 28px; min-height: 28px; padding: 0; }
+.swatch .mark { border-radius: 4px; }
+.swatch.words { padding: 0 8px; font-size: 0.86rem; }
+.swatch:checked { background-color: transparent; box-shadow: inset 0 0 0 2px @z_text; }
+
+.agenda-day { border-top: 1px solid alpha(@z_text, 0.1); padding: 12px 0; }
+.agenda-day:first-child { border-top: none; }
+.agenda-number { font-size: 1.55rem; font-weight: 700; }
+.agenda-day.today .agenda-number, .agenda-day.today .agenda-name { color: @accent_color; }
+.agenda-row { border-radius: 8px; padding: 7px 10px; font-weight: 400; background: transparent; }
+.agenda-row:hover { background-color: alpha(@z_text, 0.06); }
+.agenda-row.over { opacity: 0.6; }
+.agenda-row.cancelled .name { text-decoration: line-through; }
+
+.timebox { min-width: 5.2em; }
+.notes { padding: 10px 12px; background: transparent; }
+toast { border-radius: 10px; }
+.keys { border-radius: 4px; border: 1px solid alpha(@z_text, 0.25); padding: 1px 7px; font-size: 0.86rem; }
+.weekday { min-width: 34px; min-height: 30px; padding: 0; font-size: 0.86rem; }
+.weekday:checked { background-color: @z_accent; color: @z_on_accent; }

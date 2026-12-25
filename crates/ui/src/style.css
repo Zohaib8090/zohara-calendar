@@ -1,0 +1,53 @@
+/* The shared look of Zohara OS apps. The rules are those of
+ * docs/UI-REDESIGN.md in zohara-settings: flat fills, no gradients, no glass,
+ * one accent colour, line icons.
+ *
+ * Colours come from ~/.config/zohara/theme.json through @define-color, set by
+ * lib.rs. Sizes are relative to the system's text size, so large text works. */
+
+window,
+dialog > floating-sheet > sheet,
+dialog > bottom-sheet > sheet {
+  background-color: @z_background;
+  color: @z_text;
+}
+
+headerbar { background: transparent; box-shadow: none; }
+
+.z-title { font-size: 1.55rem; font-weight: 700; }
+.z-heading { font-size: 1.15rem; font-weight: 600; }
+.z-section { font-size: 0.95rem; font-weight: 600; }
+.z-small { font-size: 0.8rem; }
+.z-dim { color: alpha(@z_text, 0.68); }
+
+.z-sidebar {
+  background-color: shade(@z_background, 0.92);
+  border-right: 1px solid alpha(@z_text, 0.08);
+}
+
+/* Buttons: 6 px corners and never a pill. */
+button, menubutton > button, dropdown > button, splitbutton > button {
+  border-radius: 6px;
+  font-weight: 500;
+}
+button.z-main {
+  background: @z_accent;
+  color: @z_on_accent;
+}
+button.z-main:hover { background: shade(@z_accent, 1.08); }
+button.z-main:active { background: shade(@z_accent, 0.92); }
+
+.z-switch { background: alpha(@z_text, 0.06); border-radius: 8px; padding: 2px; }
+.z-switch > button { background: transparent; box-shadow: none; padding: 4px 12px; min-height: 24px; }
+.z-switch > button:hover { background: alpha(@z_text, 0.06); }
+.z-switch > button:checked { background: alpha(@z_text, 0.14); font-weight: 600; }
+
+entry, spinbutton, textview.z-field { border-radius: 6px; }
+popover > contents { border-radius: 12px; background-color: @z_raised; color: @z_text; }
+popover > arrow { background-color: @z_raised; }
+list.boxed-list, .z-card { border-radius: 10px; }
+
+*:focus-visible { outline-color: @z_accent; }
+dialog, dialog sheet { outline: none; }
+
+.z-quiet, .z-quiet * { transition: none; animation: none; }

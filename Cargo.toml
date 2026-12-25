@@ -13,6 +13,9 @@ publish = false
 zohara-calendar-core = { path = "crates/core" }
 zohara-calendar-store = { path = "crates/store" }
 zohara-calendar-client = { path = "crates/client" }
+zohara-ui = { path = "crates/ui" }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 jiff = "1"
 rusqlite = "0.37"
 rustix = "1"
