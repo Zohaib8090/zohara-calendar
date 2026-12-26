@@ -309,9 +309,14 @@ fn show_details(w: &Rc<Window>, board: &Board, rect: Rect, item: &Item, event: E
         notes.set_ellipsize(pango::EllipsizeMode::End);
         page.append(&line("view-list-symbolic", "Notes", &notes));
     }
-    let calendar = w.calendars.borrow().iter().find(|c| c.id == event.calendar).map(|c| c.name.clone());
-    let mut about = vec![calendar.unwrap_or_default()];
-    if !event.busy && !event.read_only {
+    let calendar = w.calendars.borrow().iter().find(|c| c.id == event.calendar).cloned();
+    let (name, account) = calendar.map(|c| (c.name, c.account)).unwrap_or_default();
+    let is_copy = !account.is_empty();
+    let mut about = vec![name];
+    if is_copy && about[0] != account {
+        about.push(account);
+    }
+    if !event.busy && (is_copy || !event.read_only) {
         about.push("shown as free".into());
     }
     match event.status.as_str() {

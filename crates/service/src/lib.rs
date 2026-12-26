@@ -3,6 +3,7 @@
 pub mod access;
 pub mod api;
 pub mod backup;
+pub mod copies;
 pub mod days;
 pub mod edit;
 pub mod notify;

@@ -14,6 +14,7 @@ bash -c "$install"
 export PATH="$HOME/.local/bin:$PATH"
 
 # The service starts by itself when it is first needed, and remembers.
+check zohara-calendar accounts
 check zohara-calendar add "Try the calendar" --at "today" --remind 1h
 wait_for name os.zohara.Calendar1
 check test "$(stat -c %a ~/.local/share/zohara/calendar/calendar.db)" = 600

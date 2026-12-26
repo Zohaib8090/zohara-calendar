@@ -81,7 +81,8 @@ pub struct Instance {
     /// `confirmed`, `tentative` or `cancelled`.
     pub status: String,
     pub busy: bool,
-    /// A holiday or a religious day. Nobody can change it.
+    /// A holiday, a religious day or something from a connected account.
+    /// Nobody can change it here.
     pub read_only: bool,
     /// A long time, such as Ramadan, to draw behind the events in it.
     pub background: bool,
@@ -156,8 +157,42 @@ pub struct CalendarInfo {
     pub reminders: Vec<i32>,
     /// Minutes before midnight, given to new events of a whole day.
     pub day_reminders: Vec<i32>,
-    /// Holidays and religious days. It can be hidden, and nothing else.
+    /// Holidays, religious days and calendars of connected accounts. They can
+    /// be hidden, but their events cannot be changed here.
     pub read_only: bool,
+    /// The connected account it is copied from, such as `sara@gmail.com`.
+    /// Empty for the person's own calendars and for holidays.
+    pub account: String,
+}
+
+/// A calendar of a connected account, as the account has it.
+#[derive(Clone, Debug, PartialEq, SerializeDict, DeserializeDict, Type)]
+#[zvariant(signature = "dict", deny_unknown_fields)]
+pub struct RemoteCalendar {
+    /// What the account calls it.
+    pub remote: String,
+    pub name: String,
+    pub color: String,
+    /// Whether to hide it when it is new here.
+    pub hidden: bool,
+}
+
+/// An account that events are copied from.
+#[derive(Clone, Debug, PartialEq, SerializeDict, DeserializeDict, Type)]
+#[zvariant(signature = "dict")]
+pub struct Account {
+    pub id: String,
+    /// `google` or `microsoft`.
+    pub provider: String,
+    /// The address, such as `sara@gmail.com`.
+    pub name: String,
+    /// `new`, `ok`, `offline`, `sign-in` when it has to be connected again,
+    /// `keyring` when the system's keyring is locked, or `failed`.
+    pub state: String,
+    /// What went wrong, in words for the person.
+    pub problem: String,
+    /// When its events were last fetched, in seconds since 1970, or 0.
+    pub fetched: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, SerializeDict, DeserializeDict, Type)]
@@ -343,4 +378,45 @@ pub trait Manager {
     /// Codes and names, by name.
     fn list_countries(&self) -> Result<Vec<(String, String)>, Error>;
     fn list_religions(&self) -> Result<Vec<Religion>, Error>;
+
+    /// Says which calendars an account has now. New ones are added, and those
+    /// that are gone are removed with their events.
+    fn put_account(&self, account: &str, name: &str, calendars: &[RemoteCalendar]) -> Result<(), Error>;
+    /// Makes the copy of one calendar the same as this `.ics` file. Says how
+    /// many events were different.
+    fn put_account_events(&self, account: &str, remote: &str, file: &[u8]) -> Result<u32, Error>;
+    /// Removes the copies of an account. The account itself is not touched.
+    fn remove_account(&self, account: &str) -> Result<(), Error>;
+}
+
+/// Fetches events from accounts on the internet. A program of its own, so
+/// that the one that keeps the events never needs the network. Only for the
+/// calendar's own programs.
+#[proxy(
+    interface = "os.zohara.CalendarSync1",
+    default_service = "os.zohara.CalendarSync1",
+    default_path = "/os/zohara/CalendarSync1",
+    gen_blocking = false
+)]
+pub trait Sync1 {
+    /// Which of `google` and `microsoft` this build can connect to.
+    fn list_providers(&self) -> Result<Vec<String>, Error>;
+    fn list_accounts(&self) -> Result<Vec<Account>, Error>;
+    /// Begins signing in, and answers with the page to open in the browser.
+    /// `SignInEnded` says how it went. An account that is connected already
+    /// is signed in again.
+    fn connect(&self, provider: &str) -> Result<String, Error>;
+    /// Stops waiting for the browser.
+    fn cancel(&self) -> Result<(), Error>;
+    /// Forgets the sign-in and removes the copied events from this computer.
+    fn disconnect(&self, account: &str) -> Result<(), Error>;
+    /// Fetches now instead of waiting for the next time.
+    fn refresh(&self) -> Result<(), Error>;
+
+    /// The account's id, or what went wrong. Both are empty when the person
+    /// stopped it.
+    #[zbus(signal)]
+    fn sign_in_ended(&self, account: String, problem: String);
+    #[zbus(signal)]
+    fn accounts_changed(&self);
 }

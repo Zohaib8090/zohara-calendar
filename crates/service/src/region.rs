@@ -152,6 +152,7 @@ impl State {
                 reminders: Vec::new(),
                 day_reminders: Vec::new(),
                 read_only: true,
+                account: String::new(),
             })
         };
         let mut all = Vec::new();

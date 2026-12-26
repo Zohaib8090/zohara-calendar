@@ -15,11 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev dbus libgtk-4-dev libadwaita-1-dev shellcheck
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev dbus libgtk-4-dev libadwaita-1-dev shellcheck gnome-keyring
       - run: shellcheck install.sh scripts/*.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked -p zohara-calendar-sync --test world -- --ignored
 
   speed:
     runs-on: ubuntu-24.04
@@ -37,7 +38,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libgtk-4-dev libadwaita-1-dev
+      # How Google and Microsoft know the calendar. Set in this repository's
+      # settings; without them the build works, but connects to nobody.
       - run: scripts/package.sh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          MICROSOFT_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
       - uses: actions/upload-artifact@v4
         with:
           name: package
@@ -92,6 +99,7 @@ jobs:
           cat install.sh | bash
           systemctl --user is-active zohara-calendar.service
           systemctl --user is-enabled zohara-calendar.service
+          systemctl --user is-active zohara-calendar-sync.service
           scripts/try-install.sh "cat $PWD/install.sh | bash" /tmp/shots
           if systemctl --user is-active zohara-calendar.service; then echo "it still runs"; exit 1; fi
 

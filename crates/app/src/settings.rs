@@ -1,4 +1,5 @@
-//! How the calendar looks, how it reminds, and which apps may use it.
+//! How the calendar looks, how it reminds, whose events it shows, and which
+//! apps may use it.
 
 use std::future::Future;
 use std::rc::Rc;
@@ -77,6 +78,9 @@ pub fn open(w: &Rc<Window>) {
 
     let days = adw::PreferencesPage::builder().title("Holidays").icon_name("x-office-calendar-symbolic").build();
     dialog.add(&days);
+    let accounts = adw::PreferencesPage::builder().title("Accounts").icon_name("avatar-default-symbolic").build();
+    dialog.add(&accounts);
+    crate::accounts::fill(w, &dialog, &accounts);
     let apps = adw::PreferencesPage::builder().title("Apps").icon_name("security-medium-symbolic").build();
     dialog.add(&apps);
     dialog.present(Some(&w.window));

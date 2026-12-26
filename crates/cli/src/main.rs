@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use futures_util::StreamExt;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use zohara_calendar_client::{
-    Calendar1Proxy, CalendarChanges, CalendarInfo, Changes, Error, Instance, ManagerProxy, Settings, moment,
+    Calendar1Proxy, CalendarChanges, CalendarInfo, Changes, Error, Instance, ManagerProxy, Settings, Sync1Proxy, moment,
 };
 use zohara_calendar_core::When;
 
@@ -80,6 +81,11 @@ enum Command {
     Access {
         #[command(subcommand)]
         action: Option<Access>,
+    },
+    /// Connect Google and Outlook accounts, and see their events
+    Accounts {
+        #[command(subcommand)]
+        action: Option<Accounts>,
     },
     /// See and change whose holidays are shown
     Holidays {
@@ -166,6 +172,22 @@ enum Access {
 }
 
 type Failure = Box<dyn std::error::Error>;
+
+#[derive(Subcommand)]
+enum Accounts {
+    /// Sign in with your browser
+    Connect {
+        /// google or outlook
+        service: String,
+    },
+    /// Forget the sign-in and remove the copied events
+    Disconnect {
+        /// The address, such as sara@gmail.com
+        account: String,
+    },
+    /// Fetch the events now
+    Refresh,
+}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -344,6 +366,7 @@ async fn run(command: Command) -> Result<(), Failure> {
             Some(Access::Deny { app }) => manager.set_access(&app, &[]).await?,
             Some(Access::Forget { app }) => manager.forget_app(&app).await?,
         },
+        Command::Accounts { action } => accounts(&Sync1Proxy::new(&bus).await?, action, &zone, &mut out).await?,
         Command::Holidays { show, country, location, religions, moon } => {
             let auto = |text: String| if text.eq_ignore_ascii_case("auto") { String::new() } else { text };
             let names = |text: String| {
@@ -393,6 +416,54 @@ async fn holidays(manager: &ManagerProxy<'_>, out: &mut impl Write) -> Result<()
     Ok(())
 }
 
+async fn accounts(
+    sync: &Sync1Proxy<'_>,
+    action: Option<Accounts>,
+    zone: &TimeZone,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    match action {
+        None => {
+            let accounts = sync.list_accounts().await?;
+            if accounts.is_empty() {
+                writeln!(out, "No account is connected")?;
+            }
+            for account in accounts {
+                let state = match account.state.as_str() {
+                    "ok" => {
+                        let at = zone.to_datetime(Timestamp::from_second(account.fetched)?);
+                        format!("fetched {}", at.strftime("%Y-%m-%d %H:%M"))
+                    }
+                    "new" => "not fetched yet".into(),
+                    _ => account.problem,
+                };
+                writeln!(out, "{} ({}): {state}", account.name, account.provider)?;
+            }
+        }
+        Some(Accounts::Connect { service }) => {
+            let service =
+                if service.eq_ignore_ascii_case("outlook") { "microsoft".into() } else { service.to_lowercase() };
+            let mut ended = sync.receive_sign_in_ended().await?;
+            writeln!(out, "Open this page in your browser and sign in:\n\n{}\n", sync.connect(&service).await?)?;
+            let ended = ended.next().await.ok_or("the sign-in was given up")?;
+            let ended = ended.args()?;
+            if ended.account.is_empty() {
+                return Err(if ended.problem.is_empty() { "cancelled".into() } else { ended.problem.clone().into() });
+            }
+            writeln!(out, "Connected. The events are being fetched")?;
+        }
+        Some(Accounts::Disconnect { account: name }) => {
+            let all = sync.list_accounts().await?;
+            let account =
+                all.into_iter().find(|account| account.name.eq_ignore_ascii_case(&name) || account.id == name);
+            sync.disconnect(&account.ok_or("there is no such account")?.id).await?;
+            writeln!(out, "Disconnected")?;
+        }
+        Some(Accounts::Refresh) => sync.refresh().await?,
+    }
+    Ok(())
+}
+
 async fn calendars(
     calendar: &Calendar1Proxy<'_>,
     action: Option<Calendars>,
@@ -408,7 +479,8 @@ async fn calendars(
                     (info.read_only, " (cannot be changed)"),
                 ];
                 let marks: String = marks.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect();
-                writeln!(out, "{}{marks}", info.name)?;
+                let of = if info.account.is_empty() { String::new() } else { format!(", {}", info.account) };
+                writeln!(out, "{}{of}{marks}", info.name)?;
             }
         }
         Some(Calendars::Add { name, color }) => {

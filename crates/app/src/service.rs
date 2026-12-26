@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::OnceLock;
 
 use tokio::runtime::Runtime;
-use zohara_calendar_client::{Calendar1Proxy, Error, ManagerProxy};
+use zohara_calendar_client::{Calendar1Proxy, Error, ManagerProxy, Sync1Proxy};
 
 pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -27,6 +27,14 @@ pub async fn away<T: Send + 'static>(
 pub struct Service {
     api: Calendar1Proxy<'static>,
     manager: ManagerProxy<'static>,
+    sync: Sync1Proxy<'static>,
+}
+
+/// What the program that fetches from accounts has to say.
+pub enum Told {
+    Accounts,
+    /// What went wrong, or nothing.
+    SignInEnded(String),
 }
 
 impl Service {
@@ -35,9 +43,10 @@ impl Service {
             let bus = zbus::Connection::session().await.map_err(Error::ZBus)?;
             let api = Calendar1Proxy::new(&bus).await.map_err(Error::ZBus)?;
             let manager = ManagerProxy::new(&bus).await.map_err(Error::ZBus)?;
+            let sync = Sync1Proxy::new(&bus).await.map_err(Error::ZBus)?;
             // Starts the service, and shows early whether it can be reached.
             api.list_calendars().await?;
-            Ok(Service { api, manager })
+            Ok(Service { api, manager, sync })
         })
         .await
     }
@@ -56,6 +65,39 @@ impl Service {
         W: Future<Output = Result<T, Error>> + Send + 'static,
     {
         away(work(self.manager.clone()))
+    }
+
+    pub fn sync<T, W>(&self, work: impl FnOnce(Sync1Proxy<'static>) -> W) -> impl Future<Output = Result<T, Error>>
+    where
+        T: Send + 'static,
+        W: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        away(work(self.sync.clone()))
+    }
+
+    pub fn sync_signals(&self) -> tokio::sync::mpsc::UnboundedReceiver<Told> {
+        use futures_util::StreamExt;
+        let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+        let sync = self.sync.clone();
+        runtime().spawn(async move {
+            let Ok(mut accounts) = sync.receive_accounts_changed().await else { return };
+            let Ok(mut ended) = sync.receive_sign_in_ended().await else { return };
+            loop {
+                let news = tokio::select! {
+                    () = tell.closed() => return,
+                    Some(_) = accounts.next() => Told::Accounts,
+                    Some(ended) = ended.next() => {
+                        let Ok(ended) = ended.args() else { continue };
+                        Told::SignInEnded(ended.problem.clone())
+                    }
+                    else => return,
+                };
+                if tell.send(news).is_err() {
+                    return;
+                }
+            }
+        });
+        told
     }
 
     /// One message for every change, and when the service has started again.

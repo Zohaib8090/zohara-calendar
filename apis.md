@@ -7,6 +7,7 @@ these calls and nothing else. This file lists all of them.
 | --- | --- |
 | [`os.zohara.Calendar1`](#methods) | Events, calendars, holidays, reminders and undo, for every program |
 | [`os.zohara.Calendar1.Manager`](#manager) | Settings and permissions, for the calendar's own programs |
+| [`os.zohara.CalendarSync1`](#accounts) | Connected Google and Outlook accounts, for the calendar's own programs |
 | [`os.zohara.Calendar`](#the-app) | The window: bring it up, open a day, an event or a form |
 | [`zohara-calendar`](#the-command) | The same from a terminal or a script |
 | [`zohara-calendar-client`](#rust) | The same as a Rust crate |
@@ -202,6 +203,21 @@ person chooses; travelling does not change that.
 to see the moon themselves, such as Pakistan. The notes of a day say so when it can still move. The person can correct it
 by up to two days. Public holidays are known from 2020 to 2040, for the whole country and not for single provinces.
 
+## Connected accounts
+
+The person can connect Google and Outlook accounts in the settings. Their calendars are then in `ListCalendars` like any
+other, with the address in `account`, such as `sara@gmail.com`, and their events are in every answer: `GetInstances`,
+`GetNext`, `GetDays`, `Search` and `FreeBusy`. Reminders work as well. There is nothing that your app has to do for them.
+
+They are copies, so they have `read_only` set. `UpdateCalendar` can change `hidden` and `color` of such a calendar. Any
+other change to it or its events fails with `Invalid`, because it has to be made in the account. Changes that come from an
+account send `Changed`, but are not in `ListChanges` and cannot be undone. To tell copies from holidays, look at `account`:
+it is empty for holidays.
+
+An event keeps its `id` for as long as the account is connected. `link` is the page of the online meeting, or that of the
+event at Google or Microsoft. A repeating event from Outlook has `repeats` set and an empty `repeat`, because its days are
+fetched one by one: from a year ago to two years ahead.
+
 ## Fields
 
 **An event you send** (`CreateEvent`, `UpdateEvent`, `Compose`). All are optional, except `start` for a new one. A field
@@ -228,7 +244,8 @@ and `background`.
 `ends_at` (`x`), `all_day`, `repeats`, `reminds`, `status`, `busy`, `read_only` and `background`.
 
 **A calendar** has `id`, `name`, `color`, `hidden`, `default`, `reminders` and `day_reminders` (`ai`, for new whole-day
-events, in minutes before midnight) and `read_only`. You can send all of these but `id` and `read_only`.
+events, in minutes before midnight), `read_only` and `account`. You can send all of these but `id`, `read_only` and
+`account`.
 
 ## Signals
 
@@ -271,6 +288,33 @@ the service's folder whose name begins with `zohara-calendar`. Everybody else ge
 | `religions` | `as` | Whose days are shown |
 | `moon` | `s` | `-2` to `2` days later than calculated; empty is what is usual in the country |
 
+### Accounts
+
+Another program, `zohara-calendar-sync`, signs in and fetches, so that the one that keeps the events needs no network. It is
+`os.zohara.CalendarSync1` at `/os/zohara/CalendarSync1`, starts by itself, and also answers only to the calendar's own
+programs.
+
+| Method | What it does |
+| --- | --- |
+| `ListProviders() → as` | Which of `google` and `microsoft` this build can connect to |
+| `ListAccounts() → aa{sv}` | `id`, `provider`, `name` (the address), `state`, `problem` (words for the person) and `fetched` (`x`, seconds since 1970) |
+| `Connect(s provider) → s` | Begins a sign-in and gives the page to open in the browser. It waits 15 minutes |
+| `Cancel()` | Stops waiting |
+| `Disconnect(s id)` | Forgets the sign-in and removes the copies |
+| `Refresh()` | Fetches now, and answers when it is done |
+
+A `state` is `new`, `ok`, `offline` (it tries again by itself), `sign-in` (the person has to connect it again), `keyring`
+(locked or missing) or `failed`. The signal `SignInEnded(s account, s problem)` says how a sign-in went; both are empty when
+it was cancelled. `AccountsChanged()` says to ask again.
+
+It hands over what it has fetched with three methods of `os.zohara.Calendar1.Manager`:
+
+| Method | What it does |
+| --- | --- |
+| `PutAccount(s account, s name, aa{sv} calendars)` | The calendars of an account: `remote` (its own id), `name`, `color`, `hidden` (`b`, when it is new here). Others of the account are removed |
+| `PutAccountEvents(s account, s remote, ay file) → u` | Makes a copy the same as this `.ics` file, and says how many events were different |
+| `RemoveAccount(s account)` | Removes the copies |
+
 ## The app
 
 The window is a normal desktop app: `os.zohara.Calendar`, at `/os/zohara/Calendar`, with the interface
@@ -287,7 +331,7 @@ The window is a normal desktop app: `os.zohara.Calendar`, at `/os/zohara/Calenda
 ## The command
 
 `zohara-calendar --help` lists what it does: `add`, `list`, `search`, `show`, `delete`, `undo`, `history`, `deleted`,
-`calendars`, `holidays`, `import`, `export`, `access` and `reminders`. For example:
+`calendars`, `accounts`, `holidays`, `import`, `export`, `access` and `reminders`. For example:
 
 ```sh
 zohara-calendar add "Dentist" --at "tomorrow 16:00" --remind 1h
@@ -321,7 +365,7 @@ What a desktop needs, and the call for it:
 | Dots under the days of the clock's month | `GetDays(first, last)` |
 | A band behind Ramadan and the like | `GetInstances` for the month, those with `background` |
 | The list for the day that was clicked | `GetInstances(start, end, [])` |
-| "Next: Dentist at 16:00", on the panel or the lock screen | `GetNext(5)`, and skip those with `read_only` or `all_day` |
+| "Next: Dentist at 16:00", on the panel or the lock screen | `GetNext(5)`, and skip those with `all_day`, which holidays always have |
 | A click on an event | `OpenEvent(id, occurrence)` |
 | "Open calendar", or a double click on a day | `Show(date)` |
 | A quick "New event" | `Compose({start: …})` |
@@ -404,3 +448,6 @@ busctl --user monitor os.zohara.Calendar1
 
 - `~/.local/share/zohara/calendar/calendar.db`: the events. Do not write to it; the service has it open.
 - `~/.local/share/zohara/calendar/backups/`: a copy of every calendar as `.ics`, one folder a day, 14 kept.
+- `~/.local/share/zohara/calendar/accounts.json`: which accounts are connected. Their sign-ins are in the keyring.
+- `~/.cache/zohara/calendar/`: what was last fetched from Google, so that only changes have to be fetched. The daily
+  copies leave out events from accounts, because those can be fetched again.

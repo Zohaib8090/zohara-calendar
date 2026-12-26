@@ -2,12 +2,13 @@
 
 A calendar for Zohara OS. Month, week, day and agenda, repeating events, reminders, search, Hijri dates and `.ics` files.
 Public holidays of your country and religious days, each religion in its own colour, are there from the start.
-Your events stay on your computer, with no account.
+Your events stay on your computer, with no account. If you like, it also shows the events of your Google and Outlook
+calendars.
 
 ![A month in the dark theme](docs/images/month-dark.png)
 ![A week in the light theme](docs/images/week-light.png)
 
-This is a **test version**. Google, Outlook and Nextcloud sync are not in it yet.
+This is a **test version**. Nextcloud and other calendar servers are not in it yet.
 
 ## Try it
 
@@ -24,6 +25,21 @@ updates it. To remove it, and keep your events:
 curl -fsSL https://raw.githubusercontent.com/Zohaib8090/zohara-calendar/calendar-app/install.sh | bash -s -- --uninstall
 ```
 
+## Google and Outlook
+
+Open **Settings > Accounts** in the calendar and choose Google Calendar or Outlook. Your browser opens, you sign in there,
+and your events appear. The calendar never sees your password.
+
+- It only reads. Events from an account can be changed only there.
+- It fetches every 15 minutes. From Outlook you see a year back and two years ahead.
+- The sign-in is kept in the system's keyring (KWallet, GNOME Keyring or another with the Secret Service), and nowhere
+  else. Without a keyring no account can be connected.
+- Events go straight from Google or Microsoft to your computer. There is no server of ours in between.
+- **Disconnect** removes the sign-in and the copied events from this computer. At Google it also ends the calendar's
+  access to the account, so other computers with it have to sign in again. At Microsoft you can do that on
+  [your account's page](https://account.live.com/consent/Manage).
+- Many workplaces and schools have to allow an app before you can sign in to it.
+
 ## What is in here
 
 | Part | What it is |
@@ -31,6 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Zohaib8090/zohara-calendar/calendar
 | `crates/core` | The rules of a calendar: events, repeats, time zones, `.ics` files. Does no input or output |
 | `crates/store` | One SQLite file with every event, and undo for every change |
 | `crates/service` | Owns the store, offers the API on D-Bus, shows reminders, makes a daily copy |
+| `crates/sync` | Signs in to Google and Outlook and fetches events. The only part that uses the internet |
 | `crates/client` | The API for Rust programs |
 | `crates/cli` | The `zohara-calendar` command |
 | `crates/app` | The window |
@@ -59,6 +76,19 @@ compositor and shell use them.
 - An imported alarm that would start a program is removed, always.
 - Time zone rules come from the system's own database, so they are updated with the system.
 
+## Building it
+
+`scripts/package.sh` makes the file that the installer downloads. Google and Microsoft have to know an app before anybody
+can sign in to it, so a build needs these in its environment:
+
+| Name | Where it comes from |
+| --- | --- |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | A client of the type "Desktop app" in Google Cloud, with the Calendar API on |
+| `MICROSOFT_CLIENT_ID` | An app registration in Microsoft Entra, public client, redirect `http://localhost` |
+
+On GitHub they are the repository's Actions secrets. They never go into the source. Without one of them everything works,
+and that service is not offered.
+
 ## Tests
 
 ```sh
@@ -68,7 +98,7 @@ cargo test --release -- --ignored --nocapture
 
 They need `dbus-daemon`, `dbus-send` and the headers of SQLite, GTK 4 and libadwaita. The first command includes thousands of random rules that are worked out twice, here and by the separate
 [`rrule`](https://crates.io/crates/rrule) library, and compared. It also starts the real service on a
-bus of its own and uses it the way another app would. The second checks 50,000 events and files made to do harm.
+bus of its own and uses it the way another app would, and signs in to stand-ins for Google and Microsoft. The second checks 50,000 events and files made to do harm.
 
 ## License
 

@@ -684,7 +684,15 @@ impl Window {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
+        let mut account = String::new();
         for calendar in self.calendars.borrow().iter() {
+            if !calendar.account.is_empty() && calendar.account != account {
+                let name = chip::label(&calendar.account, "z-dim");
+                name.add_css_class("account");
+                name.set_tooltip_text(Some(&calendar.account));
+                self.list.append(&name);
+            }
+            account.clone_from(&calendar.account);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             let check = gtk::CheckButton::builder().active(!calendar.hidden).hexpand(true).build();
             let name = chip::label(&calendar.name, "name");
@@ -831,7 +839,13 @@ impl Window {
 
     pub fn delete(self: &Rc<Self>, item: &Item) {
         if item.instance.read_only {
-            return self.tell("Holidays can be hidden, but not deleted");
+            let calendars = self.calendars.borrow();
+            let copied = calendars.iter().any(|c| c.id == item.instance.calendar && !c.account.is_empty());
+            return self.tell(if copied {
+                "This comes from a connected account and can only be deleted there"
+            } else {
+                "Holidays can be hidden, but not deleted"
+            });
         }
         let (w, event) = (self.clone(), item.instance.clone());
         glib::spawn_future_local(async move {

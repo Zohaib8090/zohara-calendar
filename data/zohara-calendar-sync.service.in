@@ -1,0 +1,20 @@
+[Unit]
+Description=Zohara Calendar: events from Google and Outlook accounts
+After=zohara-calendar.service
+
+[Service]
+Type=dbus
+BusName=os.zohara.CalendarSync1
+ExecStart=@bindir@/zohara-calendar-sync
+Restart=on-failure
+RestartSec=10
+# This one needs the internet. The one that keeps the events does not have it.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

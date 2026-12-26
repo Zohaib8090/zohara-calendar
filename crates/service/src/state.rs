@@ -96,10 +96,15 @@ impl State {
     pub fn calendars(&self) -> Result<Vec<wire::CalendarInfo>> {
         let default = self.store.default_calendar().map_err(failure)?.id;
         let all = self.store.calendars().map_err(failure)?;
+        let mut names = BTreeMap::new();
+        for source in all.iter().filter_map(|calendar| calendar.source.as_ref()) {
+            names.insert(source.account.clone(), self.account_name(&source.account)?);
+        }
         let mut all: Vec<_> = all
             .into_iter()
             .map(|calendar| wire::CalendarInfo {
-                read_only: false,
+                read_only: calendar.source.is_some(),
+                account: calendar.source.and_then(|source| names.get(&source.account).cloned()).unwrap_or_default(),
                 default: calendar.id == default,
                 id: calendar.id,
                 name: calendar.name,
@@ -110,6 +115,8 @@ impl State {
             })
             .collect();
         all.extend(self.day_calendars()?);
+        // The person's own first, then the days, then each account's together.
+        all.sort_by(|a, b| a.account.cmp(&b.account));
         Ok(all)
     }
 
@@ -254,7 +261,7 @@ impl State {
             status: status(event).into(),
             busy: event.availability == Availability::Busy,
             private: event.private,
-            read_only: false,
+            read_only: calendar.source.is_some(),
             background: false,
             id: entry.id.clone(),
             calendar: entry.calendar.clone(),
@@ -290,9 +297,15 @@ impl State {
         if id.is_empty() { self.store.default_calendar() } else { self.store.calendar(id) }.map_err(failure)
     }
 
+    /// The same, for something new to go in.
+    fn calendar_to_fill(&self, id: &str) -> Result<Calendar> {
+        let calendar = self.calendar_or_default(id)?;
+        if calendar.source.is_some() { Err(copied()) } else { Ok(calendar) }
+    }
+
     pub fn create_event(&mut self, app: &str, calendar: &str, changes: &Changes) -> Result<(String, u64)> {
         let edit = Edit::read(changes, None)?;
-        let calendar = self.calendar_or_default(edit.calendar().unwrap_or(calendar))?;
+        let calendar = self.calendar_to_fill(edit.calendar().unwrap_or(calendar))?;
         let now = Timestamp::now();
         let mut series = edit.create(format!("{}@zohara.os", store::new_id()), now)?;
         if !edit.has_reminders() {
@@ -323,7 +336,7 @@ impl State {
             scope = Scope::All;
         }
         let calendar = match edit.calendar() {
-            Some(to) => self.calendar_or_default(to)?.id,
+            Some(to) => self.calendar_to_fill(to)?.id,
             None => entry.calendar.clone(),
         };
         if scope != Scope::All && calendar != entry.calendar {
@@ -408,6 +421,7 @@ impl State {
     fn current(&mut self, id: &str, revision: u64) -> Result<Entry> {
         changeable(id)?;
         let entry = self.store.entry(id).map_err(failure)?;
+        self.calendar_to_fill(&entry.calendar)?;
         if revision != 0 && revision != entry.revision {
             return Err(Error::Conflict("the event has been changed in the meantime".into()));
         }
@@ -428,11 +442,18 @@ impl State {
         }
         let mut calendar = match id {
             Some(id) => self.store.calendar(id).map_err(failure)?,
-            None if self.store.calendars().map_err(failure)?.len() >= MAX_CALENDARS => {
+            None if self.store.calendars().map_err(failure)?.iter().filter(|c| c.source.is_none()).count()
+                >= MAX_CALENDARS =>
+            {
                 return Err(invalid("there are too many calendars"));
             }
             None => Calendar::new("", self.free_color()?),
         };
+        // How a copy looks here is up to the person; the rest is the account's.
+        let looks = CalendarChanges { color: changes.color.clone(), hidden: changes.hidden, ..Default::default() };
+        if calendar.source.is_some() && *changes != looks {
+            return Err(copied());
+        }
         if let Some(name) = &changes.name {
             calendar.name = name.trim().chars().filter(|c| !c.is_control()).take(100).collect();
         }
@@ -464,7 +485,7 @@ impl State {
 
     pub fn delete_calendar(&mut self, app: &str, id: &str) -> Result<u64> {
         changeable(id)?;
-        let name = self.store.calendar(id).map_err(failure)?.name;
+        let name = self.calendar_to_fill(id)?.name;
         let what = format!("Deleted the calendar {name}");
         self.store.change(app, &what, |change| change.remove_calendar(id)).map(|((), r)| r).map_err(failure)
     }
@@ -473,7 +494,7 @@ impl State {
     pub fn import(&mut self, app: &str, calendar: &str, bytes: &[u8], keep: bool) -> Result<wire::FileReport> {
         let file =
             CalendarFile::read(bytes, &Limits::default()).map_err(|error: ReadError| invalid(error.to_string()))?;
-        let calendar = self.calendar_or_default(calendar)?;
+        let calendar = self.calendar_to_fill(calendar)?;
         let mut report = wire::FileReport {
             name: file.name.clone(),
             added: 0,
@@ -561,15 +582,18 @@ impl State {
     }
 }
 
+/// Why something from a connected account stays as it is.
+fn copied() -> Error {
+    invalid("this comes from a connected account, so it can only be changed there")
+}
+
 fn past_change(past: store::Past, title: String, start: String) -> wire::Past {
     wire::Past { revision: past.revision, at: past.at.as_second(), app: past.app, what: past.what, title, start }
 }
 
 fn instance(entry: &Entry, o: &Occurrence<'_>, calendars: &[Calendar]) -> wire::Instance {
-    let color = o.event.color.clone().or_else(|| {
-        let calendar = calendars.iter().find(|calendar| calendar.id == entry.calendar)?;
-        Some(calendar.color.clone())
-    });
+    let calendar = calendars.iter().find(|calendar| calendar.id == entry.calendar);
+    let color = o.event.color.clone().or_else(|| Some(calendar?.color.clone()));
     wire::Instance {
         id: entry.id.clone(),
         occurrence: moment::write_occurrence(&o.id),
@@ -587,7 +611,7 @@ fn instance(entry: &Entry, o: &Occurrence<'_>, calendars: &[Calendar]) -> wire::
         reminds: !o.event.reminders.is_empty(),
         status: status(o.event).into(),
         busy: o.event.availability == Availability::Busy,
-        read_only: false,
+        read_only: calendar.is_some_and(|calendar| calendar.source.is_some()),
         background: false,
     }
 }

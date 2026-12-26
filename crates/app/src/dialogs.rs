@@ -425,8 +425,8 @@ pub fn about(w: &Rc<Window>) {
     page.append(&name);
     let version = format!("Version {}, for Zohara OS", env!("CARGO_PKG_VERSION"));
     page.append(&gtk::Label::builder().label(version).css_classes(["z-dim"]).build());
-    let words =
-        "Your events stay on this computer, in one file that only you can read. No event is ever sent anywhere.";
+    let words = "Your events stay on this computer, in one file that only you can read. No event is ever sent anywhere. \
+         Events of accounts that you connect are only copied from there to here.";
     page.append(&gtk::Label::builder().label(words).wrap(true).justify(gtk::Justification::Center).build());
     let who = chip::label("Made by Zohaib Baig", "z-dim");
     who.set_halign(gtk::Align::Center);

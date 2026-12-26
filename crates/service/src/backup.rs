@@ -33,6 +33,10 @@ pub fn daily(store: &mut Store, folder: &Path, today: Date) -> io::Result<bool> 
     fs::create_dir_all(&partial)?;
     let default = store.default_calendar().map_err(failed)?.id;
     for calendar in store.calendars().map_err(failed)? {
+        // The account still has these, and they are fetched again.
+        if calendar.source.is_some() {
+            continue;
+        }
         let entries = store.in_calendar(&calendar.id).map_err(failed)?;
         let mut file = CalendarFile::new(calendar.name.clone(), entries.iter().map(|e| (*e.series).clone()).collect());
         file.color = Some(calendar.color.clone());

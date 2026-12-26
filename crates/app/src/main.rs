@@ -1,5 +1,6 @@
 //! The calendar app of Zohara OS. It uses the public API and nothing else.
 
+mod accounts;
 mod agenda;
 mod board;
 mod chip;

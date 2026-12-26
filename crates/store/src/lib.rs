@@ -116,6 +116,20 @@ pub struct Calendar {
     /// Minutes before midnight, for new events of a whole day.
     #[serde(default)]
     pub day_reminders: Vec<i32>,
+    /// Set for a calendar that is a copy of one on the internet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+/// Where a copied calendar comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// The connected account, by the id this computer gave it.
+    pub account: String,
+    /// What the account calls the calendar.
+    pub remote: String,
+    /// Its colour there, to notice when only that one changes.
+    pub color: String,
 }
 
 impl Calendar {
@@ -127,6 +141,7 @@ impl Calendar {
             hidden: false,
             reminders: vec![15],
             day_reminders: Vec::new(),
+            source: None,
         }
     }
 }
@@ -242,6 +257,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn forget_meta(&self, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn calendars(&self) -> Result<Vec<Calendar>> {
         let mut query = self.db.prepare_cached("SELECT id, data FROM calendars ORDER BY position, id")?;
         let rows = query.query_map([], calendar_row)?;
@@ -257,10 +277,11 @@ impl Store {
     pub fn default_calendar(&self) -> Result<Calendar> {
         if let Some(id) = self.meta("default_calendar")?
             && let Ok(calendar) = self.calendar(&id)
+            && calendar.source.is_none()
         {
             return Ok(calendar);
         }
-        self.calendars()?.into_iter().next().ok_or(Error::NoSuchCalendar)
+        self.calendars()?.into_iter().find(|calendar| calendar.source.is_none()).ok_or(Error::NoSuchCalendar)
     }
 
     pub fn entry(&mut self, id: &str) -> Result<Entry> {
@@ -348,16 +369,32 @@ impl Store {
         what: &str,
         steps: impl FnOnce(&mut Change<'_>) -> Result<T>,
     ) -> Result<(T, u64)> {
+        self.make(Some((app, what)), steps)
+    }
+
+    /// Like [`Store::change`], for copies of what is kept somewhere else.
+    /// It cannot be undone, and does not show up among the person's changes.
+    pub fn copy<T>(&mut self, steps: impl FnOnce(&mut Change<'_>) -> Result<T>) -> Result<(T, u64)> {
+        self.make(None, steps)
+    }
+
+    fn make<T>(
+        &mut self,
+        noted: Option<(&str, &str)>,
+        steps: impl FnOnce(&mut Change<'_>) -> Result<T>,
+    ) -> Result<(T, u64)> {
         let old = self.revision()?;
         let revision = old + 1;
         let tx = self.db.transaction()?;
-        let mut change = Change { tx: &tx, revision, steps: 0 };
+        let mut change = Change { tx: &tx, revision, steps: 0, noted: noted.is_some() };
         let result = steps(&mut change)?;
         if change.steps == 0 {
             return Ok((result, old));
         }
-        let at = Timestamp::now().as_second();
-        tx.execute("INSERT INTO changes VALUES (?1, ?2, ?3, ?4)", params![revision as i64, at, app, what])?;
+        if let Some((app, what)) = noted {
+            let at = Timestamp::now().as_second();
+            tx.execute("INSERT INTO changes VALUES (?1, ?2, ?3, ?4)", params![revision as i64, at, app, what])?;
+        }
         tx.execute("INSERT OR REPLACE INTO meta VALUES ('revision', ?1)", [revision.to_string()])?;
         tx.commit()?;
         Ok((result, revision))
@@ -512,6 +549,8 @@ pub struct Change<'a> {
     tx: &'a rusqlite::Transaction<'a>,
     revision: u64,
     steps: i64,
+    /// Whether to remember how it was before.
+    noted: bool,
 }
 
 impl Change<'_> {
@@ -541,10 +580,8 @@ impl Change<'_> {
 
     /// Removes a calendar and everything in it.
     pub fn remove_calendar(&mut self, id: &str) -> Result<()> {
-        if self.kept("calendar", id)?.is_none() {
-            return Err(Error::NoSuchCalendar);
-        }
-        if self.count_calendars()? == 1 {
+        let Some(data) = self.kept("calendar", id)? else { return Err(Error::NoSuchCalendar) };
+        if !is_copy(&data) && self.count_calendars()? == 1 {
             return Err(Error::LastCalendar);
         }
         let events: Vec<String> = self
@@ -558,8 +595,11 @@ impl Change<'_> {
         self.put_kept("calendar", id, None)
     }
 
-    fn count_calendars(&self) -> Result<i64> {
-        Ok(self.tx.query_row("SELECT count(*) FROM calendars", [], |row| row.get(0))?)
+    /// The person's own ones, without copies.
+    fn count_calendars(&self) -> Result<usize> {
+        let mut query = self.tx.prepare_cached("SELECT data FROM calendars")?;
+        let all = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(all.iter().filter(|data| !is_copy(data)).count())
     }
 
     fn kept(&self, kind: &str, id: &str) -> Result<Option<String>> {
@@ -614,6 +654,9 @@ impl Change<'_> {
             }
         }
         self.steps += 1;
+        if !self.noted {
+            return Ok(());
+        }
         self.tx.prepare_cached("INSERT INTO changed VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(params![
             self.revision as i64,
             self.steps,
@@ -628,6 +671,10 @@ impl Change<'_> {
 
 fn to_json(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("plain text and numbers always fit in JSON")
+}
+
+fn is_copy(calendar: &str) -> bool {
+    serde_json::from_str::<Calendar>(calendar).is_ok_and(|calendar| calendar.source.is_some())
 }
 
 /// What search looks through.

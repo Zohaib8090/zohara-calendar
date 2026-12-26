@@ -14,7 +14,7 @@ use zbus::zvariant::Value;
 use zbus::{Connection, fdo, interface};
 use zohara_calendar_client::{
     AppAccess, CalendarChanges, CalendarInfo, Changes, Error, Event, FileReport, Instance, Past, Region, Religion,
-    Settings,
+    RemoteCalendar, Settings,
 };
 use zohara_calendar_store::Access;
 
@@ -667,6 +667,55 @@ impl Manager {
     ) -> Result<Vec<Religion>> {
         self.shared.own(bus, &header).await?;
         self.shared.state().religions()
+    }
+
+    async fn put_account(
+        &self,
+        account: &str,
+        name: &str,
+        calendars: Vec<RemoteCalendar>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<()> {
+        self.shared.own(bus, &header).await?;
+        let changed = careful(|| self.shared.state().put_account(account, name, &calendars))?;
+        self.copied(bus, changed).await;
+        Ok(())
+    }
+
+    async fn put_account_events(
+        &self,
+        account: &str,
+        remote: &str,
+        file: Vec<u8>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<u32> {
+        self.shared.own(bus, &header).await?;
+        let count = careful(|| self.shared.state().put_account_events(account, remote, &file))?;
+        self.copied(bus, count > 0).await;
+        Ok(count)
+    }
+
+    async fn remove_account(
+        &self,
+        account: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<()> {
+        self.shared.own(bus, &header).await?;
+        careful(|| self.shared.state().remove_account(account))?;
+        self.copied(bus, true).await;
+        Ok(())
+    }
+}
+
+impl Manager {
+    async fn copied(&self, bus: &Connection, changed: bool) {
+        if changed {
+            self.shared.changed.notify_one();
+            tell_changed(bus, &self.shared).await;
+        }
     }
 }
 
