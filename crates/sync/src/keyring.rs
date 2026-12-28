@@ -125,13 +125,28 @@ impl Keyring {
             return Ok(usual);
         }
         // A new user has no keyring yet. It asks for a password for one.
-        let label = HashMap::from([("org.freedesktop.Secret.Collection.Label", Value::from("Default"))]);
+        let label = HashMap::from([("org.freedesktop.Secret.Collection.Label", Value::from(self.usual_name().await))]);
         let (made, prompt) = service.create_collection(label, "default").await.map_err(trouble)?;
         if made.as_str() != "/" {
             return Ok(made);
         }
         let made = self.answer(&prompt, true).await?.ok_or_else(locked)?;
         OwnedObjectPath::try_from(made).map_err(|error| trouble(error.into()))
+    }
+
+    /// KDE opens the wallet of this one name when somebody logs in. Any other
+    /// would ask for its password every day.
+    async fn usual_name(&self) -> &'static str {
+        const KDE: [&str; 3] = ["org.kde.kwalletd6", "org.kde.kwalletd5", "org.kde.secretservicecompat"];
+        let Ok(bus) = zbus::fdo::DBusProxy::new(&self.bus).await else { return "Default" };
+        for name in KDE {
+            if let Ok(name) = name.try_into()
+                && bus.name_has_owner(name).await.unwrap_or(false)
+            {
+                return "kdewallet";
+            }
+        }
+        "Default"
     }
 
     async fn find(&self, service: &SecretsProxy<'_>, account: &str) -> Result<Option<OwnedObjectPath>> {
