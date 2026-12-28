@@ -374,7 +374,17 @@ impl World {
             .args(["--session", "--print-reply=literal", "--reply-timeout=60000", &format!("--dest={name}"), object])
             .arg(format!("{interface}.{method}"))
             .args(arguments);
-        let output = tokio::task::spawn_blocking(move || command.output()).await.unwrap().unwrap();
+        // Another test that starts a program at this moment holds the new file
+        // open for an instant, and what is open cannot be run.
+        let run = move || loop {
+            match command.output() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                done => return done.unwrap(),
+            }
+        };
+        let output = tokio::task::spawn_blocking(run).await.unwrap();
         std::fs::remove_file(&program).unwrap();
         if output.status.success() {
             Ok(String::from_utf8(output.stdout).unwrap())
