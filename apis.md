@@ -301,9 +301,9 @@ programs.
 | `Connect(s provider) → s` | Begins a sign-in and gives the page to open in the browser. It waits 15 minutes |
 | `Cancel()` | Stops waiting |
 | `Disconnect(s id)` | Forgets the sign-in and removes the copies |
-| `Refresh()` | Fetches now, and answers when it is done |
+| `Refresh()` | Fetches now, and answers when it is done. Leaves out accounts that were asked less than 30 seconds ago or have to wait |
 
-A `state` is `new`, `ok`, `offline` (it tries again by itself), `sign-in` (the person has to connect it again), `keyring`
+A `state` is `new`, `ok`, `offline` or `busy` (it tries again by itself), `sign-in` (the person has to connect it again), `keyring`
 (locked or missing) or `failed`. The signal `SignInEnded(s account, s problem)` says how a sign-in went; both are empty when
 it was cancelled. `AccountsChanged()` says to ask again.
 

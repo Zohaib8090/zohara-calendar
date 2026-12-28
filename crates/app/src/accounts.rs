@@ -234,6 +234,7 @@ impl Page {
         match account.state.as_str() {
             "new" => "Fetching events for the first time".into(),
             "offline" => "No connection. It tries again by itself".into(),
+            "busy" => "Too many requests. It waits a little and tries again by itself".into(),
             "sign-in" => "The sign-in has ended".into(),
             "keyring" | "failed" => account.problem.clone(),
             _ => {

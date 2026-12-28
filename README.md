@@ -32,6 +32,8 @@ and your events appear. The calendar never sees your password.
 
 - It only reads. Events from an account can be changed only there.
 - It fetches every 15 minutes. From Outlook you see a year back and two years ahead.
+- It asks little of Google and Microsoft: at most four requests a second, never the same account twice within 30
+  seconds, and at slightly random times. When one of them is busy it waits as long as it is told, or longer each time.
 - The sign-in is kept in the system's keyring (KWallet, GNOME Keyring or another with the Secret Service), and nowhere
   else. Without a keyring no account can be connected.
 - Events go straight from Google or Microsoft to your computer. There is no server of ours in between.

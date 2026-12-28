@@ -186,7 +186,7 @@ pub struct Account {
     pub provider: String,
     /// The address, such as `sara@gmail.com`.
     pub name: String,
-    /// `new`, `ok`, `offline`, `sign-in` when it has to be connected again,
+    /// `new`, `ok`, `offline`, `busy`, `sign-in` when it has to be connected again,
     /// `keyring` when the system's keyring is locked, or `failed`.
     pub state: String,
     /// What went wrong, in words for the person.

@@ -157,6 +157,7 @@ fn hash(verifier: &str) -> String {
     bits.as_bytes().chunks(6).map(|six| letters.as_bytes()[of(six)] as char).collect()
 }
 
+/// The status and the answer. `wait` in it becomes the `Retry-After` header.
 fn reply(net: &Shared, head: &str, body: &str) -> (u16, Json) {
     let mut net = net.lock().unwrap();
     let line = head.lines().next().unwrap();
@@ -201,7 +202,10 @@ fn reply(net: &Shared, head: &str, body: &str) -> (u16, Json) {
     let exact = page.map(|page| format!("{path}#{page}")).unwrap_or_else(|| path.to_owned());
     match net.answers.get(&exact) {
         Some(answer) => match answer["code"].as_u64() {
-            Some(code) => (code as u16, json!({ "error": { "message": "planned" } })),
+            Some(code) => {
+                let reason = answer["reason"].as_str().unwrap_or("");
+                (code as u16, json!({ "error": { "message": "planned", "code": reason }, "wait": answer["wait"] }))
+            }
             None => (200, answer.clone()),
         },
         None => (404, json!({ "error": { "message": format!("nothing at {exact}") } })),
@@ -241,9 +245,10 @@ async fn internet(net: Shared) -> String {
             tokio::spawn(async move {
                 let Some((head, body)) = read_request(&mut stream).await else { return };
                 let (status, json) = reply(&net, &head, &body);
+                let wait = json["wait"].as_str().map(|wait| format!("Retry-After: {wait}\r\n")).unwrap_or_default();
                 let json = json.to_string();
                 let head =
-                    format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json.len());
+                    format!("HTTP/1.1 {status} x\r\n{wait}Content-Length: {}\r\nConnection: close\r\n\r\n", json.len());
                 stream.write_all((head + &json).as_bytes()).await.unwrap();
             });
         }
@@ -258,6 +263,8 @@ struct World {
     net: Shared,
     secrets: Secrets,
     base: String,
+    /// What is a minute for the program, in milliseconds.
+    soon: u32,
     _others: Vec<Connection>,
 }
 
@@ -296,6 +303,7 @@ impl World {
             net,
             secrets: Secrets::default(),
             base,
+            soon: 0,
             _others: Vec::new(),
         };
         let bus = world.bus().await;
@@ -327,6 +335,7 @@ impl World {
             .env("XDG_CACHE_HOME", self.folder.join("cache"))
             .env("TZ", "Asia/Karachi")
             .env("ZOHARA_CALENDAR_STAND_IN", &self.base)
+            .env("ZOHARA_CALENDAR_SOON_MS", self.soon.to_string())
             .env("GOOGLE_CLIENT_ID", "id-of-google")
             .env("GOOGLE_CLIENT_SECRET", "not-so-secret")
             .env("MICROSOFT_CLIENT_ID", "id-of-microsoft")
@@ -552,7 +561,7 @@ async fn google_from_the_first_sign_in_to_the_last_trace() {
     world.answer(&format!("{events}#t4"), json!({ "code": 503 }));
     world.sync("Refresh", &[]).await.unwrap();
     assert_eq!(shown(&calendar).await, ["07 13:00 Lunch"]);
-    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("offline"));
+    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
     world.answer(&format!("{events}#t4"), json!({ "items": [], "nextSyncToken": "t4" }));
 
     // A pass that ends early is replaced without a word.
@@ -561,7 +570,7 @@ async fn google_from_the_first_sign_in_to_the_last_trace() {
         net.ended = net.passes;
     }
     world.sync("Refresh", &[]).await.unwrap();
-    assert!(!world.sync("ListAccounts", &[]).await.unwrap().contains("offline"));
+    assert!(!world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
 
     // Ended from Google's side, the person has to know, and sign in again.
     world.net.lock().unwrap().signed_out = true;
@@ -653,6 +662,68 @@ async fn no_keyring_no_account() {
     assert_eq!(account, "");
     assert!(problem.contains("no keyring"), "{problem}");
     assert!(!world.folder.join("data/zohara/calendar/accounts.json").exists());
+}
+
+/// The person presses the button all the time, and the other side is not asked
+/// more often for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_are_few() {
+    let mut world = World::new(true).await;
+    world.stop(2);
+    world.soon = 6_000;
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    let graph = "/graph.microsoft.com/v1.0/me/calendars";
+    let one = |id: &str| json!({ "id": id, "name": id, "isDefaultCalendar": id == "A", "owner": { "address": "sara@outlook.com" } });
+    world.answer(graph, json!({ "value": [one("A"), one("B"), one("C")] }));
+    for id in ["A", "B", "C"] {
+        world.answer(&format!("{graph}/{id}/calendarView"), json!({ "value": [] }));
+    }
+    assert_eq!(world.sign_in("microsoft", None).await.1, "");
+    let asked = |world: &World| world.net.lock().unwrap().asked.len();
+    // Once for signing in, and then the list and three calendars.
+    let first = 1 + 1 + 3;
+    for _ in 0..200 {
+        if world.sync("ListAccounts", &[]).await.unwrap().contains("ok") && asked(&world) == first {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(asked(&world), first);
+
+    // Pressed again and again, and even the program started again.
+    for _ in 0..5 {
+        world.sync("Refresh", &[]).await.unwrap();
+    }
+    world.stop(2);
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    world.sync("Refresh", &[]).await.unwrap();
+    assert_eq!(asked(&world), first);
+
+    // Too much at the first calendar: the other two are left alone, and so is
+    // everything until the time is over that Microsoft asked for.
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    world.answer(&format!("{graph}/A/calendarView"), json!({ "code": 429, "wait": "9" }));
+    world.sync("Refresh", &[]).await.unwrap();
+    let busy = std::time::Instant::now();
+    assert_eq!(asked(&world), first + 2);
+    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
+    world.answer(&format!("{graph}/A/calendarView"), json!({ "value": [] }));
+    world.stop(2);
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    while busy.elapsed() < Duration::from_millis(8_500) {
+        world.sync("Refresh", &[]).await.unwrap();
+        assert_eq!(asked(&world), first + 2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // At most a third longer than asked, and then it goes on.
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    world.sync("Refresh", &[]).await.unwrap();
+    assert_eq!(asked(&world), first + 2 + 4);
+
+    // Google says the same thing with another number.
+    let list = format!("{GOOGLE}/users/me/calendarList");
+    world.answer(&list, json!({ "code": 403, "reason": "rateLimitExceeded" }));
+    assert!(world.sign_in("google", None).await.1.contains("too many requests"));
 }
 
 /// With GNOME's keyring instead of a stand-in.

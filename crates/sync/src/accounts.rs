@@ -23,8 +23,44 @@ use crate::web::{Result, Trouble};
 
 /// Between two looks at an account.
 const USUAL: Duration = Duration::from_secs(15 * 60);
-/// After something went wrong that may be over soon.
-const SOON: Duration = Duration::from_secs(60);
+/// A busy other side is left alone for longer each time, up to this.
+const LONGEST: Duration = Duration::from_secs(60 * 60);
+/// A wait that ends later than this comes from a clock that was wrong.
+const DAY: i64 = 25 * 3600;
+
+/// After something went wrong that may be over soon. Tests cannot wait.
+fn soon() -> Duration {
+    let set = if cfg!(debug_assertions) { std::env::var("ZOHARA_CALENDAR_SOON_MS").ok() } else { None };
+    set.and_then(|set| set.parse().ok()).map_or(Duration::from_secs(60), Duration::from_millis)
+}
+
+/// The least time between two looks at an account, whoever asks for them.
+fn gap() -> Duration {
+    soon() / 2
+}
+
+/// Longer by up to a third, so that all the computers that were switched on,
+/// or turned away, at one moment do not come back at one moment.
+fn spread(wait: Duration) -> Duration {
+    let random = uuid::Uuid::new_v4().as_u128() as u32;
+    wait + wait.mul_f64(f64::from(random) / f64::from(u32::MAX) / 3.0)
+}
+
+/// How long to leave an account alone after a try, the `failures`th in a row
+/// that went wrong.
+fn pause(done: &Result<()>, failures: u32) -> Duration {
+    let more = soon().saturating_mul(1 << failures.saturating_sub(1).min(10));
+    spread(match done {
+        // What the other side asks for is the least, never the most.
+        Err(Trouble::Busy(told)) => (*told).max(more.min(LONGEST)),
+        Err(Trouble::Offline(_) | Trouble::Keyring(_)) => more.min(USUAL),
+        _ => USUAL,
+    })
+}
+
+fn milliseconds(at: SystemTime) -> i64 {
+    at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Account {
@@ -33,6 +69,24 @@ struct Account {
     name: String,
     #[serde(default)]
     fetched: i64,
+    /// When the other side was last asked, in milliseconds since 1970. This
+    /// and the next are kept in the file, so that starting again is no way
+    /// around them.
+    #[serde(default)]
+    asked: i64,
+    /// Until when it wants to be left alone.
+    #[serde(default)]
+    quiet: i64,
+}
+
+impl Account {
+    /// Whether nothing may be asked now, not even if the person wants it.
+    fn must_wait(&self, now: SystemTime) -> bool {
+        let now = milliseconds(now);
+        let is_quiet = now < self.quiet && self.quiet <= now + DAY * 1000 * 4 / 3;
+        let just_asked = self.asked <= now && now - self.asked < gap().as_millis() as i64;
+        is_quiet || just_asked
+    }
 }
 
 /// What is known about an account while this runs.
@@ -117,6 +171,7 @@ impl Accounts {
                 None if account.fetched == 0 => "new",
                 None => "ok",
                 Some(Trouble::Offline(_) | Trouble::Gone) => "offline",
+                Some(Trouble::Busy(_)) => "busy",
                 Some(Trouble::SignIn) => "sign-in",
                 Some(Trouble::Keyring(_)) => "keyring",
                 Some(Trouble::Failed(_)) => "failed",
@@ -153,8 +208,11 @@ impl Accounts {
         // Without a place for the sign-in there is no account.
         Keyring::new(&self.bus).keep(&id, &format!("Zohara Calendar: {name}"), &signed.lasting).await?;
         if known.is_none() {
-            lock(&self.list).push(Account { id: id.clone(), provider, name, fetched: 0 });
+            lock(&self.list).push(Account { id: id.clone(), provider, name, fetched: 0, asked: 0, quiet: 0 });
             self.save()?;
+        } else if let Some(account) = lock(&self.list).iter_mut().find(|account| account.id == id) {
+            // Whoever has just signed in again wants to see that it works.
+            account.asked = 0;
         }
         lock(&self.live).insert(id.clone(), Live { pass: Some(signed.pass), ..Live::default() });
         self.changed.notify_one();
@@ -262,6 +320,11 @@ impl Accounts {
             let file = match file {
                 Ok(file) => file,
                 Err(Trouble::SignIn) => return Err(Trouble::SignIn),
+                // More requests would only make it worse, or fail as well.
+                Err(trouble @ (Trouble::Busy(_) | Trouble::Offline(_))) => {
+                    first_trouble = Some(trouble);
+                    break;
+                }
                 // One calendar that cannot be read does not stop the others.
                 Err(trouble) => {
                     first_trouble.get_or_insert(trouble);
@@ -289,37 +352,48 @@ impl Accounts {
     /// Only when the person asked for it may the keyring ask for a password.
     async fn round(&self, all: bool) {
         let _turn = self.turn.lock().await;
-        let accounts = lock(&self.list).clone();
-        for account in accounts {
+        let accounts: Vec<String> = lock(&self.list).iter().map(|account| account.id.clone()).collect();
+        for id in accounts {
             let now = SystemTime::now();
+            // Read here, because an account before it may have been told to
+            // wait for this one as well.
+            let account = lock(&self.list).iter().find(|account| account.id == id).cloned();
+            let Some(account) = account.filter(|account| !account.must_wait(now)) else { continue };
             let due = lock(&self.live).get(&account.id).and_then(|live| live.next).is_none_or(|next| {
                 // The clock may have been set back.
-                next <= now || next > now + USUAL * 2
+                next <= now || next > now + LONGEST * 48
             });
             if !due && !all {
                 continue;
             }
             let done = self.fetch(&account, all).await;
-            {
+            let wait = {
                 let mut live = lock(&self.live);
                 let live = live.entry(account.id.clone()).or_default();
                 live.failures = if done.is_ok() { 0 } else { live.failures + 1 };
-                let wait = match &done {
-                    Err(Trouble::Offline(_) | Trouble::Keyring(_)) => USUAL.min(SOON * live.failures),
-                    _ => USUAL,
-                };
+                let wait = pause(&done, live.failures);
                 live.next = Some(SystemTime::now() + wait);
                 live.trouble = done.as_ref().err().cloned();
-            }
-            match &done {
-                Ok(()) => {
-                    let mut list = lock(&self.list);
-                    if let Some(kept) = list.iter_mut().find(|kept| kept.id == account.id) {
-                        kept.fetched = jiff::Timestamp::now().as_second();
+                wait
+            };
+            let now = SystemTime::now();
+            for kept in lock(&self.list).iter_mut() {
+                if kept.id == account.id {
+                    // Without an answer nothing was asked of anybody.
+                    let asked = !matches!(done, Err(Trouble::Offline(_) | Trouble::Keyring(_)));
+                    kept.asked = if asked { milliseconds(now) } else { 0 };
+                    if done.is_ok() {
+                        (kept.fetched, kept.quiet) = (milliseconds(now) / 1000, 0);
                     }
                 }
+                // The limit can be on the calendar as a whole, not on one person.
+                if matches!(done, Err(Trouble::Busy(_))) && kept.provider == account.provider {
+                    kept.quiet = kept.quiet.max(milliseconds(now + wait));
+                }
+            }
+            if let Err(trouble) = &done {
                 // Nothing in here names the account or an event.
-                Err(trouble) => eprintln!("an account was not fetched: {trouble}"),
+                eprintln!("an account was not fetched: {trouble}");
             }
             if let Err(error) = self.save() {
                 eprintln!("{error}");
@@ -344,7 +418,7 @@ impl Accounts {
         self.wake.notify_one();
     }
 
-    /// Fetches everything now and says how it went.
+    /// Fetches now, except what was fetched a moment ago and what has to wait.
     pub async fn refresh(&self) {
         self.round(true).await;
     }
@@ -359,5 +433,46 @@ impl Accounts {
                 () = tokio::time::sleep(Duration::from_secs(20)) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_grow_and_differ() {
+        let minutes = |done: &Result<()>, failures| pause(done, failures).as_secs_f64() / 60.0;
+        let busy = |told: u64| Err(Trouble::Busy(Duration::from_secs(told * 60)));
+        for (done, failures, least) in [
+            (Ok(()), 0, 15.0),
+            (busy(0), 1, 1.0),
+            (busy(0), 3, 4.0),
+            (busy(0), 40, 60.0),
+            (busy(10), 1, 10.0),
+            (busy(300), 9, 300.0),
+            (Err(Trouble::Offline(String::new())), 2, 2.0),
+            (Err(Trouble::Offline(String::new())), 40, 15.0),
+        ] {
+            let found: Vec<f64> = (0..50).map(|_| minutes(&done, failures)).collect();
+            assert!(found.iter().all(|wait| (least..=least * 1.34).contains(wait)), "{done:?} {failures}: {found:?}");
+            assert!(found.iter().any(|wait| *wait != found[0]));
+        }
+    }
+
+    #[test]
+    fn a_wrong_clock_does_not_stop_it_for_ever() {
+        let now = SystemTime::now();
+        let account = |asked: i64, quiet: i64| Account {
+            id: String::new(),
+            provider: Provider::Google,
+            name: String::new(),
+            fetched: 0,
+            asked: milliseconds(now) + asked * 1000,
+            quiet: milliseconds(now) + quiet * 1000,
+        };
+        assert!(account(-5, -1).must_wait(now) && account(-500, 60).must_wait(now));
+        assert!(!account(-31, -1).must_wait(now) && !account(9_999, -1).must_wait(now));
+        assert!(!account(-500, 40 * 86_400).must_wait(now));
     }
 }
