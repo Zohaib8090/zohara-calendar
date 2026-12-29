@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zohara_calendar_client::RemoteCalendar;
 use zohara_calendar_core::Zone;
 
 use crate::provider::{Found, Provider, pages};
 use crate::text::File;
-use crate::web::{Result, address, escape};
+use crate::web::{Result, Trouble, address, escape};
 
 /// How far back and ahead events are fetched.
 const MONTHS_BACK: i32 = 12;
@@ -23,10 +24,13 @@ const FIELDS: &str = "id,subject,body,location,start,end,isAllDay,isCancelled,ty
 originalStartTimeZone,showAs,sensitivity,isReminderOn,reminderMinutesBeforeStart,responseStatus,onlineMeeting,\
 onlineMeetingUrl,webLink,categories";
 
+/// The sign-in goes along to an address, so it must not go anywhere else.
+fn ours(address: Option<&str>) -> Option<String> {
+    address.filter(|address| address.starts_with(&format!("{}/", Provider::Microsoft.data()))).map(str::to_owned)
+}
+
 fn next(_: &str, page: &Value) -> Option<String> {
-    let next = page["@odata.nextLink"].as_str()?;
-    // The sign-in goes along, so it must not go anywhere else.
-    next.starts_with(&format!("{}/", Provider::Microsoft.data())).then(|| next.to_owned())
+    ours(page["@odata.nextLink"].as_str())
 }
 
 pub fn calendars(token: &str) -> Result<Found> {
@@ -87,6 +91,48 @@ pub fn fetch(token: &str, calendar: &str, today: Date) -> Result<Vec<Value>> {
         all.extend(page["value"].as_array().into_iter().flatten().cloned());
     })?;
     Ok(all)
+}
+
+/// Where Microsoft tells what has changed in a calendar since it was last
+/// asked there. A look at it is one small request while nothing has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    address: String,
+    /// The first day of it.
+    from: String,
+}
+
+impl Link {
+    /// Whether it is about the time that events are fetched for now.
+    pub fn fits(&self, today: Date) -> bool {
+        window(today).is_some_and(|(from, _)| from.to_string() == self.from)
+    }
+
+    /// Reads up to where it goes on from. Says whether there was anything.
+    fn follow(address: String, from: String, token: &str) -> Result<(Self, bool)> {
+        let mut any = false;
+        let last = pages(address, token, &["odata.maxpagesize=250"], next, |page| {
+            any |= page["value"].as_array().is_some_and(|value| !value.is_empty());
+        })?;
+        let address = ours(last["@odata.deltaLink"].as_str());
+        let address = address.ok_or_else(|| Trouble::Failed("Microsoft does not tell changes here".into()))?;
+        Ok((Link { address, from }, any))
+    }
+
+    pub fn new(token: &str, calendar: &str, today: Date) -> Result<Self> {
+        let base = format!("{}/me/calendars/{}/calendarView/delta", Provider::Microsoft.data(), escape(calendar));
+        let (from, to) = window(today).unwrap_or((today, today));
+        let (start, end) = (format!("{from}T00:00:00Z"), format!("{to}T00:00:00Z"));
+        let first = address(&base, &[("startDateTime", &*start), ("endDateTime", &*end)]);
+        Ok(Self::follow(first, from.to_string(), token)?.0)
+    }
+
+    /// Where to go on from the next time, and whether anything has changed.
+    pub fn look(self, token: &str) -> Result<(Self, bool)> {
+        // It may come from a file.
+        let address = ours(Some(&self.address)).ok_or(Trouble::Gone)?;
+        Self::follow(address, self.from, token)
+    }
 }
 
 /// An instant as a line, in the zone it was planned in when that is known.

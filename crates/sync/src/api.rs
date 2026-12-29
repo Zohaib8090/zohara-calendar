@@ -114,10 +114,13 @@ impl Sync1 {
         self.accounts.remove(account).await
     }
 
-    async fn refresh(&self, #[zbus(header)] header: Header<'_>, #[zbus(connection)] bus: &Connection) -> Result<()> {
+    async fn refresh(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<(u32, String)> {
         own(bus, &header).await?;
-        self.accounts.refresh().await;
-        Ok(())
+        Ok(self.accounts.refresh().await)
     }
 
     #[zbus(signal)]

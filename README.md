@@ -31,9 +31,12 @@ Open **Settings > Accounts** in the calendar and choose Google Calendar or Outlo
 and your events appear. The calendar never sees your password.
 
 - It only reads. Events from an account can be changed only there.
-- It fetches every 15 minutes. From Outlook you see a year back and two years ahead.
-- It asks little of Google and Microsoft: at most four requests a second, never the same account twice within 30
-  seconds, and at slightly random times. When one of them is busy it waits as long as it is told, or longer each time.
+- It looks for changes two or three times a minute, in the calendars that you have shown, and every 15 minutes in the
+  hidden ones. From Outlook you see a year back and two years ahead.
+- To see a change at once, press the refresh button at the top, or F5. That works three times in a minute, and then the
+  button rests.
+- It asks as little of Google and Microsoft as it can: only for what has changed, at most four requests a second, and at
+  slightly random times. When one of them is busy it waits as long as it is told, or longer each time.
 - The sign-in is kept in the system's keyring (KWallet, GNOME Keyring or another with the Secret Service), and nowhere
   else. Without a keyring no account can be connected.
 - Events go straight from Google or Microsoft to your computer. There is no server of ours in between.
@@ -41,6 +44,14 @@ and your events appear. The calendar never sees your password.
   access to the account, so other computers with it have to sign in again. At Microsoft you can do that on
   [your account's page](https://account.live.com/consent/Manage).
 - Many workplaces and schools have to allow an app before you can sign in to it.
+
+### How many people that is enough for
+
+Checked on 29 December 2026. Google allows a registered app 10,000 requests a minute for all of its users together, and 600
+for each. One shown calendar takes about 2.5 a minute, so about 4,000 calendars can be looked at at the same moment, or
+2,000 people with two each. Google recommends notices to a server instead of asking this often. Microsoft allows 1,000 a
+minute for each mailbox and 780,000 for the app, which is enough for about 300,000 calendars. The two times are `OPEN` and
+`CLOSED` in `crates/sync/src/accounts.rs`, for while the calendar's window is open and closed.
 
 ## What is in here
 

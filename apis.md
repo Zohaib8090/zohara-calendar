@@ -301,17 +301,20 @@ programs.
 | `Connect(s provider) → s` | Begins a sign-in and gives the page to open in the browser. It waits 15 minutes |
 | `Cancel()` | Stops waiting |
 | `Disconnect(s id)` | Forgets the sign-in and removes the copies |
-| `Refresh()` | Fetches now, and answers when it is done. Leaves out accounts that were asked less than 30 seconds ago or have to wait |
+| `Refresh() → us` | Fetches now, and answers when it is done: `0`, and what went wrong, or nothing. More than three times in a minute, or while Google or Microsoft is busy, it fetches nothing and answers after how many seconds it can again, and words for the person |
 
 A `state` is `new`, `ok`, `offline` or `busy` (it tries again by itself), `sign-in` (the person has to connect it again), `keyring`
 (locked or missing) or `failed`. The signal `SignInEnded(s account, s problem)` says how a sign-in went; both are empty when
 it was cancelled. `AccountsChanged()` says to ask again.
 
-It hands over what it has fetched with three methods of `os.zohara.Calendar1.Manager`:
+By itself it looks for changes two or three times a minute in the calendars that are shown, and every 15 minutes in all.
+
+It hands over what it has fetched with these methods of `os.zohara.Calendar1.Manager`:
 
 | Method | What it does |
 | --- | --- |
 | `PutAccount(s account, s name, aa{sv} calendars)` | The calendars of an account: `remote` (its own id), `name`, `color`, `hidden` (`b`, when it is new here). Others of the account are removed |
+| `HiddenOfAccount(s account) → as` | Its calendars that are not shown, by `remote` |
 | `PutAccountEvents(s account, s remote, ay file) → u` | Makes a copy the same as this `.ics` file, and says how many events were different |
 | `RemoveAccount(s account)` | Removes the copies |
 
@@ -449,5 +452,6 @@ busctl --user monitor os.zohara.Calendar1
 - `~/.local/share/zohara/calendar/calendar.db`: the events. Do not write to it; the service has it open.
 - `~/.local/share/zohara/calendar/backups/`: a copy of every calendar as `.ics`, one folder a day, 14 kept.
 - `~/.local/share/zohara/calendar/accounts.json`: which accounts are connected. Their sign-ins are in the keyring.
-- `~/.cache/zohara/calendar/`: what was last fetched from Google, so that only changes have to be fetched. The daily
+- `~/.cache/zohara/calendar/`: what was last fetched from Google, and where to go on from at Microsoft, so that
+  only changes have to be fetched. The daily
   copies leave out events from accounts, because those can be fetched again.

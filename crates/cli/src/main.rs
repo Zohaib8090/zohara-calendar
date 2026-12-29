@@ -459,7 +459,12 @@ async fn accounts(
             sync.disconnect(&account.ok_or("there is no such account")?.id).await?;
             writeln!(out, "Disconnected")?;
         }
-        Some(Accounts::Refresh) => sync.refresh().await?,
+        Some(Accounts::Refresh) => {
+            let (_, problem) = sync.refresh().await?;
+            if !problem.is_empty() {
+                return Err(problem.into());
+            }
+        }
     }
     Ok(())
 }

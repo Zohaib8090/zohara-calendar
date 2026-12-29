@@ -82,10 +82,17 @@ async fn run() -> Result<(), Failure> {
 }
 
 /// Starts over when the calendar service does, and when a keyring appears.
+/// Also sees whether the calendar's window is open.
 async fn follow(bus: zbus::Connection, accounts: Arc<Accounts>) -> zbus::Result<()> {
-    let mut changes = fdo::DBusProxy::new(&bus).await?.receive_name_owner_changed().await?;
+    const WINDOW: &str = "os.zohara.Calendar";
+    let names = fdo::DBusProxy::new(&bus).await?;
+    let mut changes = names.receive_name_owner_changed().await?;
+    accounts.window(names.name_has_owner(WINDOW.try_into()?).await?);
     while let Some(change) = changes.next().await {
         let change = change.args()?;
+        if change.name() == WINDOW {
+            accounts.window(change.new_owner().is_some());
+        }
         if change.new_owner().is_none() {
             continue;
         }

@@ -16,10 +16,9 @@ const PROVIDERS: [(&str, &str); 2] = [("google", "Google Calendar"), ("microsoft
 struct Page {
     w: Rc<Window>,
     connected: adw::PreferencesGroup,
-    rows: RefCell<Vec<gtk::Widget>>,
+    rows: RefCell<Vec<(Account, adw::ActionRow)>>,
     connect: Vec<(&'static str, adw::ActionRow)>,
     wait: adw::ActionRow,
-    refresh: gtk::Button,
     /// The page to sign in at, while the browser has it.
     waiting: RefCell<Option<String>>,
     /// Something is being asked of the program that fetches.
@@ -31,6 +30,7 @@ pub fn fill(w: &Rc<Window>, dialog: &adw::PreferencesDialog, page: &adw::Prefere
     let connected = adw::PreferencesGroup::builder().title("Connected").build();
     let refresh = gtk::Button::builder().icon_name("view-refresh-symbolic").css_classes(["flat"]).build();
     refresh.set_tooltip_text(Some("Fetch events now"));
+    refresh.set_action_name(Some("win.refresh"));
     connected.set_header_suffix(Some(&refresh));
     connected.set_visible(false);
     page.add(&connected);
@@ -56,7 +56,6 @@ pub fn fill(w: &Rc<Window>, dialog: &adw::PreferencesDialog, page: &adw::Prefere
         rows: RefCell::default(),
         connect,
         wait,
-        refresh,
         waiting: RefCell::default(),
         busy: Cell::new(false),
     });
@@ -91,12 +90,6 @@ pub fn fill(w: &Rc<Window>, dialog: &adw::PreferencesDialog, page: &adw::Prefere
             }
         });
     }
-    let weak = Rc::downgrade(&this);
-    this.refresh.connect_clicked(move |_| {
-        if let Some(this) = weak.upgrade() {
-            this.fetch();
-        }
-    });
 
     glib::spawn_future_local(listen(Rc::downgrade(&this), w.service.sync_signals()));
     // The page lives until the settings are closed. A sign-in that is still
@@ -175,39 +168,38 @@ impl Page {
         });
     }
 
-    fn fetch(self: &Rc<Self>) {
-        self.refresh.set_sensitive(false);
-        let this = self.clone();
-        glib::spawn_future_local(async move {
-            if let Err(error) = this.w.service.sync(|api| async move { api.refresh().await }).await {
-                this.w.trouble(&error);
-            }
-            this.refresh.set_sensitive(true);
-            this.look().await;
-        });
-    }
-
     async fn look(self: &Rc<Self>) {
         let accounts = match self.w.service.sync(|api| async move { api.list_accounts().await }).await {
             Ok(accounts) => accounts,
             Err(error) => return self.w.trouble(&error),
         };
-        for row in self.rows.take() {
+        // It tells several times a minute that it has looked. The rows stay
+        // then, or a button would go away under the pointer.
+        let is_same =
+            |(old, new): (&(Account, adw::ActionRow), &Account)| old.0.id == new.id && old.0.state == new.state;
+        let same = self.rows.borrow().len() == accounts.len() && self.rows.borrow().iter().zip(&accounts).all(is_same);
+        if same {
+            for ((_, row), account) in self.rows.borrow().iter().zip(&accounts) {
+                row.set_subtitle(&self.subtitle(account));
+            }
+            return;
+        }
+        for (_, row) in self.rows.take() {
             self.connected.remove(&row);
         }
         self.connected.set_visible(!accounts.is_empty());
         for account in accounts {
             let row = self.row(&account);
             self.connected.add(&row);
-            self.rows.borrow_mut().push(row.upcast());
+            self.rows.borrow_mut().push((account, row));
         }
     }
 
     fn row(self: &Rc<Self>, account: &Account) -> adw::ActionRow {
         let kind = PROVIDERS.iter().find(|(id, _)| *id == account.provider);
-        let (provider, name) = kind.copied().unwrap_or(PROVIDERS[0]);
+        let (provider, _) = kind.copied().unwrap_or(PROVIDERS[0]);
         let row = adw::ActionRow::builder().use_markup(false).title(&account.name).build();
-        row.set_subtitle(&format!("{name}. {}", self.state(account)));
+        row.set_subtitle(&self.subtitle(account));
         if account.state == "sign-in" {
             let again = gtk::Button::builder().label("Sign in again").valign(gtk::Align::Center).build();
             again.add_css_class("z-main");
@@ -228,6 +220,11 @@ impl Page {
         });
         row.add_suffix(&end);
         row
+    }
+
+    fn subtitle(&self, account: &Account) -> String {
+        let name = PROVIDERS.iter().find(|(id, _)| *id == account.provider).map_or("", |(_, name)| name);
+        format!("{name}. {}", self.state(account))
     }
 
     fn state(&self, account: &Account) -> String {

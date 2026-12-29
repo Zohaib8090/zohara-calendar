@@ -382,6 +382,8 @@ pub trait Manager {
     /// Says which calendars an account has now. New ones are added, and those
     /// that are gone are removed with their events.
     fn put_account(&self, account: &str, name: &str, calendars: &[RemoteCalendar]) -> Result<(), Error>;
+    /// Those of its calendars that the person does not have shown.
+    fn hidden_of_account(&self, account: &str) -> Result<Vec<String>, Error>;
     /// Makes the copy of one calendar the same as this `.ics` file. Says how
     /// many events were different.
     fn put_account_events(&self, account: &str, remote: &str, file: &[u8]) -> Result<u32, Error>;
@@ -410,8 +412,10 @@ pub trait Sync1 {
     fn cancel(&self) -> Result<(), Error>;
     /// Forgets the sign-in and removes the copied events from this computer.
     fn disconnect(&self, account: &str) -> Result<(), Error>;
-    /// Fetches now instead of waiting for the next time.
-    fn refresh(&self) -> Result<(), Error>;
+    /// Fetches now instead of waiting for the next time. Answers how many
+    /// seconds to wait when it was asked too often, and what to tell the
+    /// person. The words are empty when all went well.
+    fn refresh(&self) -> Result<(u32, String), Error>;
 
     /// The account's id, or what went wrong. Both are empty when the person
     /// stopped it.

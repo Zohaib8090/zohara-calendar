@@ -6,23 +6,31 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use zbus::Connection;
-use zohara_calendar_client::{self as wire, Error, ManagerProxy};
+use zohara_calendar_client::{self as wire, Error, ManagerProxy, RemoteCalendar};
 
 use crate::google::{self, Known};
 use crate::keyring::Keyring;
-use crate::microsoft;
+use crate::microsoft::{self, Link};
 use crate::provider::{Found, Provider};
 use crate::sign_in::{Pass, SignedIn, away, renew, revoke};
 use crate::web::{Result, Trouble};
 
-/// Between two looks at an account.
-const USUAL: Duration = Duration::from_secs(15 * 60);
+/// Between two looks at an account while the calendar's window is open, and
+/// while it is closed: two or three times a minute. Each look asks only for
+/// what has changed, in the calendars that are shown.
+const OPEN: Duration = Duration::from_secs(22);
+const CLOSED: Duration = OPEN;
+/// Between two thorough looks: which calendars there are, and all of them.
+const THOROUGH: Duration = Duration::from_secs(15 * 60);
+/// How often a person can have it look in a minute.
+const PRESSES: usize = 3;
 /// A busy other side is left alone for longer each time, up to this.
 const LONGEST: Duration = Duration::from_secs(60 * 60);
 /// A wait that ends later than this comes from a clock that was wrong.
@@ -34,9 +42,17 @@ fn soon() -> Duration {
     set.and_then(|set| set.parse().ok()).map_or(Duration::from_secs(60), Duration::from_millis)
 }
 
-/// The least time between two looks at an account, whoever asks for them.
+/// The least time between two looks at an account that nobody asked for,
+/// whatever wakes this program up.
 fn gap() -> Duration {
-    soon() / 2
+    soon() / 3
+}
+
+/// Between two looks when all is well. Tests cannot wait here either.
+fn usual(is_open: bool) -> Duration {
+    let set = if cfg!(debug_assertions) { std::env::var("ZOHARA_CALENDAR_PACE_MS").ok() } else { None };
+    let usual = if is_open { OPEN } else { CLOSED };
+    set.and_then(|set| set.parse().ok()).map_or(usual, Duration::from_millis)
 }
 
 /// Longer by up to a third, so that all the computers that were switched on,
@@ -48,13 +64,14 @@ fn spread(wait: Duration) -> Duration {
 
 /// How long to leave an account alone after a try, the `failures`th in a row
 /// that went wrong.
-fn pause(done: &Result<()>, failures: u32) -> Duration {
+fn pause<T>(done: &Result<T>, failures: u32, usual: Duration) -> Duration {
     let more = soon().saturating_mul(1 << failures.saturating_sub(1).min(10));
     spread(match done {
         // What the other side asks for is the least, never the most.
         Err(Trouble::Busy(told)) => (*told).max(more.min(LONGEST)),
-        Err(Trouble::Offline(_) | Trouble::Keyring(_)) => more.min(USUAL),
-        _ => USUAL,
+        Err(Trouble::Offline(_) | Trouble::Keyring(_)) => more.min(THOROUGH),
+        Err(_) => THOROUGH,
+        Ok(_) => usual,
     })
 }
 
@@ -77,16 +94,44 @@ struct Account {
     /// Until when it wants to be left alone.
     #[serde(default)]
     quiet: i64,
+    /// When the person last had it look, as often as that counts.
+    #[serde(default)]
+    pressed: Vec<i64>,
+}
+
+/// The time until then. A clock that was wrong must not make it a long one.
+fn left(until: i64, now: i64, most: i64) -> Duration {
+    let left = until - now;
+    Duration::from_millis(if left <= most { left.max(0) as u64 } else { 0 })
 }
 
 impl Account {
-    /// Whether nothing may be asked now, not even if the person wants it.
-    fn must_wait(&self, now: SystemTime) -> bool {
-        let now = milliseconds(now);
-        let is_quiet = now < self.quiet && self.quiet <= now + DAY * 1000 * 4 / 3;
-        let just_asked = self.asked <= now && now - self.asked < gap().as_millis() as i64;
-        is_quiet || just_asked
+    /// How long the other side wants to be left alone, whoever asks.
+    fn quiet(&self, now: SystemTime) -> Duration {
+        left(self.quiet, milliseconds(now), DAY * 1000 * 4 / 3)
     }
+
+    /// How long until a look that nobody asked for.
+    fn rest(&self, now: SystemTime) -> Duration {
+        let gap = gap().as_millis() as i64;
+        self.quiet(now).max(left(self.asked + gap, milliseconds(now), gap))
+    }
+
+    /// How long the button does nothing, because it was pressed so often.
+    fn enough(&self, now: SystemTime) -> Duration {
+        let minute = soon().as_millis() as i64;
+        let first = self.pressed.iter().rev().nth(PRESSES - 1);
+        first.map_or(Duration::ZERO, |first| left(first + minute, milliseconds(now), minute))
+    }
+}
+
+/// What is known of the calendars of an account, so that only what has
+/// changed is asked for.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    google: HashMap<String, Known>,
+    outlook: HashMap<String, Link>,
 }
 
 /// What is known about an account while this runs.
@@ -96,6 +141,19 @@ struct Live {
     trouble: Option<Trouble>,
     failures: u32,
     next: Option<SystemTime>,
+    /// When to look thoroughly again.
+    thorough: Option<SystemTime>,
+    calendars: Vec<RemoteCalendar>,
+    /// Google's usual reminders of each calendar.
+    usual: google::Usual,
+    kept: Option<Kept>,
+    /// Calendars that cannot be read, and why. Left alone until the next
+    /// thorough look.
+    broken: HashMap<String, Trouble>,
+    /// How often in a row Outlook spoke of a change that made no difference.
+    in_vain: HashMap<String, u32>,
+    /// When the list of accounts was last written because of this one.
+    saved: Option<Instant>,
     /// What each calendar held when the service last got it.
     given: HashMap<String, u64>,
 }
@@ -106,6 +164,7 @@ pub struct Accounts {
     live: Mutex<HashMap<String, Live>>,
     file: PathBuf,
     cache: PathBuf,
+    is_open: AtomicBool,
     /// One at a time: fetching, connecting and disconnecting.
     turn: tokio::sync::Mutex<()>,
     pub wake: Notify,
@@ -147,6 +206,7 @@ impl Accounts {
             live: Mutex::default(),
             file,
             cache: cache.to_owned(),
+            is_open: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             changed: Notify::new(),
@@ -164,7 +224,8 @@ impl Accounts {
     }
 
     pub fn show(&self) -> Vec<wire::Account> {
-        let live = lock(&self.live);
+        // Always in this order, so that nobody waits for each other.
+        let (list, live) = (lock(&self.list), lock(&self.live));
         let show = |account: &Account| {
             let trouble = live.get(&account.id).and_then(|live| live.trouble.as_ref());
             let state = match trouble {
@@ -185,7 +246,7 @@ impl Accounts {
                 fetched: account.fetched,
             }
         };
-        lock(&self.list).iter().map(show).collect()
+        list.iter().map(show).collect()
     }
 
     fn cache_of(&self, account: &str) -> PathBuf {
@@ -208,11 +269,20 @@ impl Accounts {
         // Without a place for the sign-in there is no account.
         Keyring::new(&self.bus).keep(&id, &format!("Zohara Calendar: {name}"), &signed.lasting).await?;
         if known.is_none() {
-            lock(&self.list).push(Account { id: id.clone(), provider, name, fetched: 0, asked: 0, quiet: 0 });
+            lock(&self.list).push(Account {
+                id: id.clone(),
+                provider,
+                name,
+                fetched: 0,
+                asked: 0,
+                quiet: 0,
+                pressed: Vec::new(),
+            });
             self.save()?;
         } else if let Some(account) = lock(&self.list).iter_mut().find(|account| account.id == id) {
             // Whoever has just signed in again wants to see that it works.
             account.asked = 0;
+            account.pressed.clear();
         }
         lock(&self.live).insert(id.clone(), Live { pass: Some(signed.pass), ..Live::default() });
         self.changed.notify_one();
@@ -261,120 +331,261 @@ impl Accounts {
         Ok(pass)
     }
 
-    async fn fetch(&self, account: &Account, ask: bool) -> Result<()> {
-        let done = self.fetch_with(account, ask).await;
+    async fn fetch(&self, account: &Account, by_person: bool) -> Result<Option<Trouble>> {
+        let done = self.fetch_with(account, by_person).await;
         if done != Err(Trouble::SignIn) {
             return done;
         }
         // The pass may have ended early. A new one shows whether that was it.
         let had = lock(&self.live).get_mut(&account.id).and_then(|live| live.pass.take());
-        if had.is_some() { self.fetch_with(account, ask).await } else { done }
+        if had.is_some() { self.fetch_with(account, by_person).await } else { done }
     }
 
-    async fn fetch_with(&self, account: &Account, ask: bool) -> Result<()> {
-        let token = self.pass(account, ask).await?.token;
+    /// Fetches what is new. The answer has the first trouble with a single
+    /// calendar, which is no reason to leave the others alone.
+    async fn fetch_with(&self, account: &Account, by_person: bool) -> Result<Option<Trouble>> {
+        let id = &account.id;
+        let token = self.pass(account, by_person).await?.token;
+        let (thorough, kept) = {
+            let mut live = lock(&self.live);
+            let live = live.entry(id.clone()).or_default();
+            let now = SystemTime::now();
+            // Longer than it can be means that the clock was set back.
+            let due = live.thorough.is_none_or(|at| at <= now || at > now + THOROUGH * 2);
+            (by_person || due, live.kept.take())
+        };
+        let mut kept = kept.unwrap_or_else(|| {
+            // It can always be fetched again, so a broken file is an empty one.
+            let bytes = std::fs::read(self.cache_of(id)).ok();
+            bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+        });
+        let mut is_new = false;
+        let done = self.look(account, &token, thorough, &mut kept, &mut is_new).await;
+        // Otherwise the file is a little old, and still a place to go on from.
+        if is_new || thorough {
+            let bytes = serde_json::to_vec(&kept).unwrap_or_default();
+            if let Err(error) = write(&self.cache_of(id), &bytes) {
+                eprintln!("what is known about an account was not saved: {error}");
+            }
+        }
+        let mut live = lock(&self.live);
+        let live = live.entry(id.clone()).or_default();
+        live.kept = Some(kept);
+        if thorough && done.is_ok() {
+            live.thorough = Some(SystemTime::now() + spread(THOROUGH));
+        }
+        done.map(|()| live.broken.values().next().cloned())
+    }
+
+    async fn look(
+        &self,
+        account: &Account,
+        token: &str,
+        thorough: bool,
+        kept: &mut Kept,
+        is_new: &mut bool,
+    ) -> Result<()> {
+        let id = &account.id;
         let service =
             |error: Error| Trouble::Failed(format!("The calendar did not take the events: {}", error.message()));
         let manager = ManagerProxy::new(&self.bus).await.map_err(|error| service(error.into()))?;
-        let (provider, id) = (account.provider, account.id.clone());
-        let read = {
-            let token = token.clone();
-            away(move || match provider {
+        let (mut calendars, usual) = if thorough {
+            let (provider, token) = (account.provider, token.to_owned());
+            let (Found { calendars, .. }, usual) = away(move || match provider {
                 Provider::Google => google::list(&token),
                 Provider::Microsoft => microsoft::calendars(&token).map(|found| (found, google::Usual::new())),
             })
+            .await?;
+            manager.put_account(id, &account.name, &calendars).await.map_err(service)?;
+            let is_there = |remote: &String| calendars.iter().any(|calendar| calendar.remote == *remote);
+            kept.google.retain(|remote, _| is_there(remote));
+            kept.outlook.retain(|remote, _| is_there(remote));
+            let mut live = lock(&self.live);
+            let live = live.entry(id.clone()).or_default();
+            (live.calendars, live.usual) = (calendars.clone(), usual.clone());
+            live.broken.clear();
+            (calendars, usual)
+        } else {
+            let live = lock(&self.live);
+            let live = live.get(id);
+            live.map(|live| (live.calendars.clone(), live.usual.clone())).unwrap_or_default()
         };
-        let (Found { calendars, .. }, usual) = read.await?;
-        manager.put_account(&id, &account.name, &calendars).await.map_err(service)?;
-
-        let path = self.cache_of(&id);
-        // It can always be fetched again, so a broken file is an empty one.
-        let kept = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let mut kept: HashMap<String, Known> = kept.unwrap_or_default();
-        kept.retain(|remote, _| calendars.iter().any(|calendar| calendar.remote == *remote));
-        let mut first_trouble = None;
-        for calendar in calendars {
-            let (token, remote) = (token.clone(), calendar.remote.clone());
-            let file = match provider {
+        // Those that nobody looks at can wait for the next thorough look.
+        let hidden = manager.hidden_of_account(id).await.map_err(service)?;
+        if thorough {
+            calendars.sort_by_key(|calendar| hidden.contains(&calendar.remote));
+        } else {
+            let live = lock(&self.live);
+            let broken = live.get(id).map(|live| &live.broken);
+            calendars.retain(|calendar| {
+                !hidden.contains(&calendar.remote)
+                    && !broken.is_some_and(|broken| broken.contains_key(&calendar.remote))
+            });
+        }
+        for RemoteCalendar { remote, .. } in calendars {
+            let has = lock(&self.live).get(id).is_some_and(|live| live.given.contains_key(&remote));
+            let all = thorough || !has;
+            let read = match account.provider {
                 Provider::Google => {
-                    let mut known = kept.remove(&remote).unwrap_or_default();
                     let usual = usual.get(&remote).cloned().unwrap_or_default();
-                    let done = away(move || {
-                        let mut done = google::fetch(&token, &remote, &mut known);
-                        if done == Err(Trouble::Gone) {
-                            known = Known::default();
-                            done = google::fetch(&token, &remote, &mut known);
-                        }
-                        let file = google::file(&known, &usual);
-                        Ok((known, done.map(|()| file)))
-                    });
-                    let (known, file) = done.await?;
-                    kept.insert(calendar.remote.clone(), known);
-                    file
+                    self.read_google(token, &remote, usual, all, kept, is_new).await
                 }
-                Provider::Microsoft => {
-                    let today = jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::now()).date();
-                    away(move || microsoft::fetch(&token, &remote, today).map(|items| microsoft::file(&items))).await
-                }
+                Provider::Microsoft => self.read_outlook(token, &remote, all, kept).await,
             };
-            let file = match file {
-                Ok(file) => file,
-                Err(Trouble::SignIn) => return Err(Trouble::SignIn),
+            let (file, link) = match read {
+                Ok(Some(read)) => read,
+                Ok(None) => continue,
                 // More requests would only make it worse, or fail as well.
-                Err(trouble @ (Trouble::Busy(_) | Trouble::Offline(_))) => {
-                    first_trouble = Some(trouble);
-                    break;
-                }
+                Err(trouble @ (Trouble::SignIn | Trouble::Busy(_) | Trouble::Offline(_))) => return Err(trouble),
                 // One calendar that cannot be read does not stop the others.
                 Err(trouble) => {
-                    first_trouble.get_or_insert(trouble);
+                    lock(&self.live).entry(id.clone()).or_default().broken.insert(remote, trouble);
                     continue;
                 }
             };
             let new = mark(&file);
-            let same = lock(&self.live).get(&id).is_some_and(|live| live.given.get(&calendar.remote) == Some(&new));
+            let same = lock(&self.live).get(id).is_some_and(|live| live.given.get(&remote) == Some(&new));
             if !same {
-                manager.put_account_events(&id, &calendar.remote, &file).await.map_err(service)?;
+                // If this does not work, it is all given again.
+                let forget = |live: &mut HashMap<String, Live>| live.get_mut(id).and_then(|l| l.given.remove(&remote));
+                forget(&mut lock(&self.live));
+                manager.put_account_events(id, &remote, &file).await.map_err(service)?;
+                lock(&self.live).entry(id.clone()).or_default().given.insert(remote.clone(), new);
+            }
+            // Only now, or a change could be seen and never shown.
+            if let Some(link) = link {
                 let mut live = lock(&self.live);
-                live.entry(id.clone()).or_default().given.insert(calendar.remote.clone(), new);
+                let in_vain = live.entry(id.clone()).or_default().in_vain.entry(remote.clone()).or_default();
+                *in_vain = if same && !all { *in_vain + 1 } else { 0 };
+                if *in_vain >= 5 {
+                    // Not worth reading everything for, again and again. The
+                    // next thorough look begins anew.
+                    kept.outlook.remove(&remote);
+                    continue;
+                }
+                kept.outlook.insert(remote, link);
             }
         }
-        if provider == Provider::Google {
-            let bytes = serde_json::to_vec(&kept).unwrap_or_default();
-            if let Err(error) = write(&path, &bytes) {
-                eprintln!("what is known about an account was not saved: {error}");
-            }
-        }
-        first_trouble.map_or(Ok(()), Err)
+        Ok(())
     }
 
-    /// Fetches from every account whose time has come, or from all of them.
-    /// Only when the person asked for it may the keyring ask for a password.
-    async fn round(&self, all: bool) {
+    /// The events of a calendar, or nothing when they are the same as before.
+    async fn read_google(
+        &self,
+        token: &str,
+        remote: &str,
+        usual: Vec<i64>,
+        all: bool,
+        kept: &mut Kept,
+        is_new: &mut bool,
+    ) -> Result<Option<(Vec<u8>, Option<Link>)>> {
+        let mut known = kept.google.remove(remote).unwrap_or_default();
+        let (token, calendar) = (token.to_owned(), remote.to_owned());
+        let (known, done) = away(move || {
+            let mut done = google::fetch(&token, &calendar, &mut known);
+            if done == Err(Trouble::Gone) {
+                known = Known::default();
+                done = google::fetch(&token, &calendar, &mut known);
+            }
+            let file = done.map(|new| (new, (new || all).then(|| google::file(&known, &usual))));
+            Ok((known, file))
+        })
+        .await?;
+        kept.google.insert(remote.to_owned(), known);
+        let (new, file) = done?;
+        *is_new |= new;
+        Ok(file.map(|file| (file, None)))
+    }
+
+    /// Microsoft only tells here that something has changed. Then the days
+    /// are read again, because what it tells of a series is not complete.
+    async fn read_outlook(
+        &self,
+        token: &str,
+        remote: &str,
+        all: bool,
+        kept: &mut Kept,
+    ) -> Result<Option<(Vec<u8>, Option<Link>)>> {
+        let today = jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::now()).date();
+        let (token, calendar) = (token.to_owned(), remote.to_owned());
+        let link = kept.outlook.get(remote).filter(|link| link.fits(today)).cloned();
+        let read = move || {
+            // Without a link it is looked at only as often as it was before
+            // there were any.
+            let (link, changed) = match link {
+                Some(link) if !all => link.look(&token).map(|(link, changed)| (Some(link), changed)),
+                None if all => microsoft::Link::new(&token, &calendar, today).map(|link| (Some(link), true)),
+                link => Ok((link, false)),
+            }
+            .or_else(|trouble| match trouble {
+                Trouble::Gone | Trouble::Failed(_) => Ok((None, true)),
+                other => Err(other),
+            })?;
+            if !changed && !all {
+                return Ok((link, None));
+            }
+            let items = microsoft::fetch(&token, &calendar, today)?;
+            Ok((link, Some(microsoft::file(&items))))
+        };
+        let (link, file) = away(read).await?;
+        match (&link, file) {
+            (_, Some(file)) => {
+                if link.is_none() {
+                    kept.outlook.remove(remote);
+                }
+                Ok(Some((file, link)))
+            }
+            (Some(link), None) => {
+                kept.outlook.insert(remote.to_owned(), link.clone());
+                Ok(None)
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Looks at every account whose time has come, or at all of them because
+    /// the person wants it. Only then may the keyring ask for a password.
+    /// Says how many were looked at.
+    async fn round(&self, by_person: bool) -> usize {
         let _turn = self.turn.lock().await;
         let accounts: Vec<String> = lock(&self.list).iter().map(|account| account.id.clone()).collect();
+        let mut looked = 0;
         for id in accounts {
             let now = SystemTime::now();
             // Read here, because an account before it may have been told to
             // wait for this one as well.
-            let account = lock(&self.list).iter().find(|account| account.id == id).cloned();
-            let Some(account) = account.filter(|account| !account.must_wait(now)) else { continue };
-            let due = lock(&self.live).get(&account.id).and_then(|live| live.next).is_none_or(|next| {
-                // The clock may have been set back.
-                next <= now || next > now + LONGEST * 48
-            });
-            if !due && !all {
-                continue;
-            }
-            let done = self.fetch(&account, all).await;
-            let wait = {
+            let account = {
+                let mut list = lock(&self.list);
+                let Some(account) = list.iter_mut().find(|account| account.id == id) else { continue };
+                let wait = if by_person { account.quiet(now).max(account.enough(now)) } else { account.rest(now) };
+                if !wait.is_zero() || (!by_person && !self.wait_for(account, now).is_zero()) {
+                    continue;
+                }
+                if by_person {
+                    account.pressed.push(milliseconds(now));
+                    let old = account.pressed.len().saturating_sub(PRESSES);
+                    account.pressed.drain(..old);
+                }
+                account.clone()
+            };
+            looked += 1;
+            let done = self.fetch(&account, by_person).await;
+            let usual = usual(self.is_open.load(Ordering::Relaxed));
+            let (wait, is_other, is_long) = {
                 let mut live = lock(&self.live);
                 let live = live.entry(account.id.clone()).or_default();
                 live.failures = if done.is_ok() { 0 } else { live.failures + 1 };
-                let wait = pause(&done, live.failures);
+                let wait = pause(&done, live.failures, usual);
                 live.next = Some(SystemTime::now() + wait);
-                live.trouble = done.as_ref().err().cloned();
-                wait
+                let trouble = done.clone().unwrap_or_else(Some);
+                let is_other = trouble != live.trouble;
+                live.trouble = trouble;
+                // The disk need not hear of every look at which nothing happened.
+                let is_long = live.saved.is_none_or(|at| at.elapsed() > THOROUGH);
+                if is_long {
+                    live.saved = Some(Instant::now());
+                }
+                (wait, is_other, is_long)
             };
             let now = SystemTime::now();
             for kept in lock(&self.list).iter_mut() {
@@ -383,7 +594,10 @@ impl Accounts {
                     let asked = !matches!(done, Err(Trouble::Offline(_) | Trouble::Keyring(_)));
                     kept.asked = if asked { milliseconds(now) } else { 0 };
                     if done.is_ok() {
-                        (kept.fetched, kept.quiet) = (milliseconds(now) / 1000, 0);
+                        kept.quiet = 0;
+                    }
+                    if done == Ok(None) {
+                        kept.fetched = milliseconds(now) / 1000;
                     }
                 }
                 // The limit can be on the calendar as a whole, not on one person.
@@ -391,21 +605,25 @@ impl Accounts {
                     kept.quiet = kept.quiet.max(milliseconds(now + wait));
                 }
             }
-            if let Err(trouble) = &done {
+            if let (true, Err(trouble)) = (is_other, &done) {
                 // Nothing in here names the account or an event.
                 eprintln!("an account was not fetched: {trouble}");
             }
-            if let Err(error) = self.save() {
+            if (by_person || is_other || is_long || done.is_err())
+                && let Err(error) = self.save()
+            {
                 eprintln!("{error}");
             }
             self.changed.notify_one();
         }
+        looked
     }
 
     /// The calendar service may have started again, perhaps with nothing.
     pub fn give_again(&self) {
         for live in lock(&self.live).values_mut() {
             live.given.clear();
+            live.thorough = None;
             live.next = None;
         }
         self.wake.notify_one();
@@ -418,19 +636,61 @@ impl Accounts {
         self.wake.notify_one();
     }
 
-    /// Fetches now, except what was fetched a moment ago and what has to wait.
-    pub async fn refresh(&self) {
-        self.round(true).await;
+    /// The calendar's window was opened or closed.
+    pub fn window(&self, is_open: bool) {
+        if !self.is_open.swap(is_open, Ordering::Relaxed) && is_open {
+            self.fetch_soon();
+        }
+    }
+
+    /// Fetches now, unless the person has asked for it all the time or the
+    /// other side wants to be left alone. Then the answer is for how many
+    /// seconds, and always what to tell the person.
+    pub async fn refresh(&self) -> (u32, String) {
+        if self.round(true).await > 0 {
+            let live = lock(&self.live);
+            let trouble = live.values().find_map(|live| live.trouble.as_ref());
+            return (0, trouble.map(ToString::to_string).unwrap_or_default());
+        }
+        let now = SystemTime::now();
+        let list = lock(&self.list);
+        let Some(account) = list.iter().min_by_key(|one| one.quiet(now).max(one.enough(now))) else {
+            return (0, "No account is connected".into());
+        };
+        let (quiet, enough) = (account.quiet(now), account.enough(now));
+        let seconds = quiet.max(enough).as_secs_f64().ceil().max(1.0) as u32;
+        let time = match seconds {
+            1 => "a second".to_owned(),
+            2..100 => format!("{seconds} seconds"),
+            _ => format!("{} minutes", seconds.div_ceil(60)),
+        };
+        // Short, or a narrow window would cut off the time.
+        let words = if quiet > enough { "Too many requests. Try again in" } else { "You can refresh again in" };
+        (seconds, format!("{words} {time}"))
+    }
+
+    /// How long until this account's time has come.
+    fn wait_for(&self, account: &Account, now: SystemTime) -> Duration {
+        let next = lock(&self.live).get(&account.id).and_then(|live| live.next);
+        let wait = next.and_then(|next| next.duration_since(now).ok()).unwrap_or_default();
+        // The clock may have been set back.
+        let wait = if wait > LONGEST * 48 { Duration::ZERO } else { wait };
+        wait.max(account.rest(now))
     }
 
     pub async fn run(&self) {
+        // Short waits by the clock on the wall, because the other clock stands
+        // still while the computer sleeps.
+        const LONG: Duration = Duration::from_secs(10);
         loop {
             self.round(false).await;
-            // Short waits by the clock on the wall, because the other clock
-            // stands still while the computer sleeps.
+            let wait = {
+                let (list, now) = (lock(&self.list), SystemTime::now());
+                list.iter().map(|account| self.wait_for(account, now)).min().unwrap_or(LONG)
+            };
             tokio::select! {
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(Duration::from_secs(20)) => {}
+                () = tokio::time::sleep(wait.clamp(Duration::from_millis(50), LONG)) => {}
             }
         }
     }
@@ -442,10 +702,11 @@ mod tests {
 
     #[test]
     fn waits_grow_and_differ() {
-        let minutes = |done: &Result<()>, failures| pause(done, failures).as_secs_f64() / 60.0;
+        let minutes = |done: &Result<()>, failures| pause(done, failures, OPEN).as_secs_f64() / 60.0;
         let busy = |told: u64| Err(Trouble::Busy(Duration::from_secs(told * 60)));
         for (done, failures, least) in [
-            (Ok(()), 0, 15.0),
+            (Ok(()), 0, 22.0 / 60.0),
+            (Err(Trouble::SignIn), 1, 15.0),
             (busy(0), 1, 1.0),
             (busy(0), 3, 4.0),
             (busy(0), 40, 60.0),
@@ -470,9 +731,18 @@ mod tests {
             fetched: 0,
             asked: milliseconds(now) + asked * 1000,
             quiet: milliseconds(now) + quiet * 1000,
+            pressed: Vec::new(),
         };
-        assert!(account(-5, -1).must_wait(now) && account(-500, 60).must_wait(now));
-        assert!(!account(-31, -1).must_wait(now) && !account(9_999, -1).must_wait(now));
-        assert!(!account(-500, 40 * 86_400).must_wait(now));
+        let rest = |asked, quiet| account(asked, quiet).rest(now).as_secs();
+        assert_eq!((rest(-5, -1), rest(-500, 60)), (15, 60));
+        assert_eq!((rest(-21, -1), rest(9_999, -1), rest(-500, 40 * 86_400)), (0, 0, 0));
+
+        let mut account = account(-500, -1);
+        let mut enough = |pressed: &[i64]| {
+            account.pressed = pressed.iter().map(|at| milliseconds(now) + at * 1000).collect();
+            account.enough(now).as_secs()
+        };
+        assert_eq!((enough(&[-20, -10]), enough(&[-50, -20, -10, -5])), (0, 40));
+        assert_eq!((enough(&[-61, -10, -5]), enough(&[9_999, 9_999, 9_999])), (0, 0));
     }
 }

@@ -265,6 +265,8 @@ struct World {
     base: String,
     /// What is a minute for the program, in milliseconds.
     soon: u32,
+    /// Between two looks that nobody asked for, in milliseconds.
+    pace: u32,
     _others: Vec<Connection>,
 }
 
@@ -304,6 +306,7 @@ impl World {
             secrets: Secrets::default(),
             base,
             soon: 0,
+            pace: 22_000,
             _others: Vec::new(),
         };
         let bus = world.bus().await;
@@ -336,6 +339,7 @@ impl World {
             .env("TZ", "Asia/Karachi")
             .env("ZOHARA_CALENDAR_STAND_IN", &self.base)
             .env("ZOHARA_CALENDAR_SOON_MS", self.soon.to_string())
+            .env("ZOHARA_CALENDAR_PACE_MS", self.pace.to_string())
             .env("GOOGLE_CLIENT_ID", "id-of-google")
             .env("GOOGLE_CLIENT_SECRET", "not-so-secret")
             .env("MICROSOFT_CLIENT_ID", "id-of-microsoft")
@@ -607,16 +611,15 @@ async fn google_from_the_first_sign_in_to_the_last_trace() {
 async fn outlook_and_what_can_go_wrong() {
     let mut world = World::new(true).await;
     let calendar = world.calendar().await;
-    let graph = "/graph.microsoft.com/v1.0/me/calendars";
     let own = json!({ "id": "A=", "name": "Calendar", "color": "auto", "hexColor": "", "isDefaultCalendar": true, "canEdit": true,
         "owner": { "name": "Sara", "address": "sara@outlook.com" } });
-    world.answer(graph, json!({ "value": [own] }));
+    world.answer(GRAPH, json!({ "value": [own] }));
     let day = |id: &str, title: &str, day: &str, hour: u8| {
         json!({ "id": id, "type": "singleInstance", "subject": title, "originalStartTimeZone": "Pakistan Standard Time",
             "start": { "dateTime": format!("{day}T{hour:02}:00:00.0000000"), "timeZone": "UTC" },
             "end": { "dateTime": format!("{day}T{:02}:30:00.0000000", hour), "timeZone": "UTC" } })
     };
-    let view = format!("{graph}/A%3D/calendarView");
+    let view = format!("{GRAPH}/A%3D/calendarView");
     let next = format!("{}{view}?skip=2", world.base);
     world.answer(&view, json!({ "value": [day("1", "Meeting", "2027-01-05", 4)], "@odata.nextLink": next }));
     world.answer(&format!("{view}#2"), json!({ "value": [day("2", "Review", "2027-01-06", 4)] }));
@@ -631,7 +634,7 @@ async fn outlook_and_what_can_go_wrong() {
     until(&calendar, &["05 09:00 Meeting", "06 09:00 Review"]).await;
     {
         let net = world.net.lock().unwrap();
-        let asked = net.asked.iter().find(|asked| asked.contains("startDateTime")).unwrap();
+        let asked = net.asked.iter().find(|asked| asked.contains("calendarView?startDateTime")).unwrap();
         assert!(asked.contains("subject") && !asked.contains("attendees"), "{asked}");
     }
 
@@ -674,66 +677,173 @@ async fn no_keyring_no_account() {
     assert!(!world.folder.join("data/zohara/calendar/accounts.json").exists());
 }
 
+const GRAPH: &str = "/graph.microsoft.com/v1.0/me/calendars";
+
+impl World {
+    fn asked(&self) -> usize {
+        self.net.lock().unwrap().asked.len()
+    }
+
+    /// What was asked since then, without what follows the `?`.
+    fn asked_since(&self, at: usize) -> Vec<String> {
+        let net = self.net.lock().unwrap();
+        net.asked[at..].iter().map(|one| one.split('?').next().unwrap().to_owned()).collect()
+    }
+
+    /// Outlook says what is new since `at`, and to go on from `then`.
+    fn news(&self, calendar: &str, at: &str, then: &str, news: Json) {
+        let path = format!("{GRAPH}/{calendar}/calendarView/delta");
+        let link = format!("{}{path}?skip={then}", self.base);
+        let key = if at.is_empty() { path } else { format!("{path}#{at}") };
+        self.answer(&key, json!({ "value": news, "@odata.deltaLink": link }));
+    }
+
+    async fn rested(&self, wanted: usize) {
+        for _ in 0..200 {
+            if self.sync("ListAccounts", &[]).await.unwrap().contains("ok") && self.asked() == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("asked {} and not {wanted}: {:?}", self.asked(), self.asked_since(0));
+    }
+}
+
 /// The person presses the button all the time, and the other side is not asked
 /// more often for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_are_few() {
     let mut world = World::new(true).await;
     world.stop(2);
-    world.soon = 6_000;
+    world.soon = 12_000;
+    world.pace = 600_000;
     world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
-    let graph = "/graph.microsoft.com/v1.0/me/calendars";
     let one = |id: &str| json!({ "id": id, "name": id, "isDefaultCalendar": id == "A", "owner": { "address": "sara@outlook.com" } });
-    world.answer(graph, json!({ "value": [one("A"), one("B"), one("C")] }));
+    world.answer(GRAPH, json!({ "value": [one("A"), one("B"), one("C")] }));
     for id in ["A", "B", "C"] {
-        world.answer(&format!("{graph}/{id}/calendarView"), json!({ "value": [] }));
+        world.answer(&format!("{GRAPH}/{id}/calendarView"), json!({ "value": [] }));
+        world.news(id, "", "a", json!([]));
+        world.news(id, "a", "a", json!([]));
     }
     assert_eq!(world.sign_in("microsoft", None).await.1, "");
-    let asked = |world: &World| world.net.lock().unwrap().asked.len();
-    // Once for signing in, and then the list and three calendars.
-    let first = 1 + 1 + 3;
+    // Once for signing in, and then the list and three calendars, each with
+    // the place to go on from.
+    let first = 1 + 1 + 3 * 2;
+    world.rested(first).await;
+
+    // Three times in a minute it looks at everything, and then it says no,
+    // also after the program has started again.
+    for _ in 0..3 {
+        assert!(world.sync("Refresh", &[]).await.unwrap().contains("uint32 0"));
+    }
+    let last = std::time::Instant::now();
+    assert_eq!(world.asked(), first + 3 * 4);
+    for _ in 0..5 {
+        let said = world.sync("Refresh", &[]).await.unwrap();
+        assert!(said.contains("You can refresh again in") && !said.contains("uint32 0"), "{said}");
+    }
+    assert_eq!(world.asked(), first + 3 * 4);
+    world.stop(2);
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    assert!(world.sync("Refresh", &[]).await.unwrap().contains("You can refresh again in"));
+
+    // Too much at the first calendar: the other two are left alone, and so is
+    // everything until the time is over that Microsoft asked for.
+    tokio::time::sleep(Duration::from_secs(13).saturating_sub(last.elapsed())).await;
+    let before = world.asked();
+    world.answer(&format!("{GRAPH}/A/calendarView"), json!({ "code": 429, "wait": "14" }));
+    assert!(world.sync("Refresh", &[]).await.unwrap().contains("too many requests"));
+    let busy = std::time::Instant::now();
+    assert_eq!(world.asked(), before + 2);
+    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
+    world.answer(&format!("{GRAPH}/A/calendarView"), json!({ "value": [] }));
+    world.stop(2);
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    while busy.elapsed() < Duration::from_millis(13_500) {
+        assert!(world.sync("Refresh", &[]).await.unwrap().contains("Too many requests. Try again in"));
+        assert_eq!(world.asked(), before + 2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // At most a third longer than asked, and then it goes on by itself.
     for _ in 0..200 {
-        if world.sync("ListAccounts", &[]).await.unwrap().contains("ok") && asked(&world) == first {
+        if world.asked() == before + 2 + 4 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(asked(&world), first);
-
-    // Pressed again and again, and even the program started again.
-    for _ in 0..5 {
-        world.sync("Refresh", &[]).await.unwrap();
-    }
-    world.stop(2);
-    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
-    world.sync("Refresh", &[]).await.unwrap();
-    assert_eq!(asked(&world), first);
-
-    // Too much at the first calendar: the other two are left alone, and so is
-    // everything until the time is over that Microsoft asked for.
-    tokio::time::sleep(Duration::from_millis(3_100)).await;
-    world.answer(&format!("{graph}/A/calendarView"), json!({ "code": 429, "wait": "9" }));
-    world.sync("Refresh", &[]).await.unwrap();
-    let busy = std::time::Instant::now();
-    assert_eq!(asked(&world), first + 2);
-    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
-    world.answer(&format!("{graph}/A/calendarView"), json!({ "value": [] }));
-    world.stop(2);
-    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
-    while busy.elapsed() < Duration::from_millis(8_500) {
-        world.sync("Refresh", &[]).await.unwrap();
-        assert_eq!(asked(&world), first + 2);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    // At most a third longer than asked, and then it goes on.
-    tokio::time::sleep(Duration::from_millis(4_000)).await;
-    world.sync("Refresh", &[]).await.unwrap();
-    assert_eq!(asked(&world), first + 2 + 4);
+    assert_eq!(world.asked(), before + 2 + 4);
 
     // Google says the same thing with another number.
     let list = format!("{GOOGLE}/users/me/calendarList");
     world.answer(&list, json!({ "code": 403, "reason": "rateLimitExceeded" }));
     assert!(world.sign_in("google", None).await.1.contains("too many requests"));
+}
+
+/// Without anybody pressing anything, a change is there soon, and one small
+/// request is all that a calendar costs while there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_come_by_themselves() {
+    let mut world = World::new(true).await;
+    world.stop(2);
+    world.pace = 300;
+    world.start("zohara-calendar-sync", "os.zohara.CalendarSync1").await;
+    let calendar = world.calendar().await;
+    let one = |id: &str, more: Json| {
+        let mut one =
+            json!({ "id": id, "name": id, "isDefaultCalendar": id == "A", "owner": { "address": "sara@outlook.com" } });
+        one.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        one
+    };
+    // The second is hidden, and the third cannot tell what has changed.
+    let holidays = one("Holidays", json!({ "canEdit": false }));
+    world.answer(GRAPH, json!({ "value": [one("A", json!({})), holidays, one("C", json!({}))] }));
+    let event = |title: &str, hour: u8| {
+        json!({ "id": title, "type": "singleInstance", "subject": title,
+            "start": { "dateTime": format!("2027-01-05T{hour:02}:00:00.0000000") },
+            "end": { "dateTime": format!("2027-01-05T{hour:02}:30:00.0000000") } })
+    };
+    let view = |id: &str| format!("{GRAPH}/{id}/calendarView");
+    world.answer(&view("A"), json!({ "value": [event("Meeting", 4)] }));
+    world.answer(&view("Holidays"), json!({ "value": [] }));
+    world.answer(&view("C"), json!({ "value": [event("Club", 5)] }));
+    for id in ["A", "Holidays"] {
+        world.news(id, "", "a", json!([{ "id": "Meeting" }]));
+        world.news(id, "a", "a", json!([]));
+    }
+    assert_eq!(world.sign_in("microsoft", None).await.1, "");
+    until(&calendar, &["05 09:00 Meeting", "05 10:00 Club"]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let quiet = world.asked();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let asked = world.asked_since(quiet);
+    let small = format!("{}/delta", view("A"));
+    assert!((3..=8).contains(&asked.len()) && asked.iter().all(|one| *one == small), "{asked:?}");
+
+    // Something changes. If it cannot be read at first, it is not forgotten.
+    world.answer(&view("A"), json!({ "code": 500 }));
+    world.news("A", "b", "b", json!([]));
+    world.news("A", "a", "b", json!([{ "id": "Meeting" }]));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
+    world.answer(&view("A"), json!({ "value": [event("Meeting, later", 7)] }));
+    until(&calendar, &["05 10:00 Club", "05 12:00 Meeting, later"]).await;
+    assert!(!world.sync("ListAccounts", &[]).await.unwrap().contains("busy"));
+
+    // Shown from now on, so it is looked at as well.
+    let calendars = calendar.list_calendars().await.unwrap();
+    let hidden = calendars.iter().find(|calendar| calendar.name == "Holidays").unwrap();
+    assert!(hidden.hidden);
+    let show = CalendarChanges { hidden: Some(false), ..CalendarChanges::default() };
+    calendar.update_calendar(&hidden.id, &show).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let shown = world.asked();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(world.asked_since(shown).contains(&format!("{}/delta", view("Holidays"))));
+
+    // Microsoft has forgotten where we were: everything is read again.
+    world.answer(&format!("{small}#b"), json!({ "code": 410 }));
+    world.answer(&view("A"), json!({ "value": [] }));
+    until(&calendar, &["05 10:00 Club"]).await;
 }
 
 /// With GNOME's keyring instead of a stand-in.
@@ -757,13 +867,12 @@ async fn a_real_keyring() {
     world.children.push(keyring);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let calendar = world.calendar().await;
-    let graph = "/graph.microsoft.com/v1.0/me/calendars";
     let owner = json!({ "address": "sara@outlook.com" });
     let one = json!({ "id": "A", "name": "Calendar", "isDefaultCalendar": true, "canEdit": true, "owner": owner });
-    world.answer(graph, json!({ "value": [one] }));
+    world.answer(GRAPH, json!({ "value": [one] }));
     let event = json!({ "id": "1", "type": "singleInstance", "subject": "Meeting", "isAllDay": true,
         "start": { "dateTime": "2027-01-05T00:00:00.0000000" }, "end": { "dateTime": "2027-01-06T00:00:00.0000000" } });
-    world.answer(&format!("{graph}/A/calendarView"), json!({ "value": [event] }));
+    world.answer(&format!("{GRAPH}/A/calendarView"), json!({ "value": [event] }));
     let (account, problem) = world.sign_in("microsoft", None).await;
     assert_eq!(problem, "");
     until(&calendar, &["05 00:00 Meeting"]).await;

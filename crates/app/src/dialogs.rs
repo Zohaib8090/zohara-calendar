@@ -397,7 +397,15 @@ pub fn keys(w: &Rc<Window>) {
                 ("Redo", "Ctrl+Shift+Z"),
             ],
         ),
-        ("Everything else", &[("Import a file", "Ctrl+O"), ("Settings", "Ctrl+,"), ("Close", "Ctrl+W")]),
+        (
+            "Everything else",
+            &[
+                ("Refresh from your accounts", "F5"),
+                ("Import a file", "Ctrl+O"),
+                ("Settings", "Ctrl+,"),
+                ("Close", "Ctrl+W"),
+            ],
+        ),
     ];
     let page = adw::PreferencesPage::new();
     for (title, keys) in groups {

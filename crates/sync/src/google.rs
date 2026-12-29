@@ -65,29 +65,33 @@ pub fn calendars(token: &str) -> Result<Found> {
 }
 
 /// Fetches what is new since `known`. The answer is `Gone` when Google has
-/// forgotten; then everything has to be fetched again.
-pub fn fetch(token: &str, calendar: &str, known: &mut Known) -> Result<()> {
+/// forgotten; then everything has to be fetched again. Says whether anything
+/// was new.
+pub fn fetch(token: &str, calendar: &str, known: &mut Known) -> Result<bool> {
     let base = format!("{}/calendars/{}/events", Provider::Google.data(), escape(calendar));
     let mut query = vec![("maxResults", "2500")];
     if !known.token.is_empty() {
         query.push(("syncToken", &known.token));
     }
-    let mut items = known.items.clone();
+    let mut news = Vec::new();
     let last = pages(address(&base, &query), token, &[], next, |page| {
         for item in page["items"].as_array().into_iter().flatten() {
             let Some(id) = item["id"].as_str() else { continue };
             // A single day that was cancelled still says that it is not there.
-            if item["status"] == "cancelled" && item["recurringEventId"].is_null() {
-                items.remove(id);
-            } else {
-                items.insert(id.to_owned(), needed(item));
-            }
+            let gone = item["status"] == "cancelled" && item["recurringEventId"].is_null();
+            news.push((id.to_owned(), (!gone).then(|| needed(item))));
         }
     })?;
     // Only now, so that a list that broke off halfway changes nothing.
-    known.items = items;
+    let is_new = known.token.is_empty() || !news.is_empty();
+    for (id, item) in news {
+        match item {
+            Some(item) => drop(known.items.insert(id, item)),
+            None => drop(known.items.remove(&id)),
+        }
+    }
     known.token = last["nextSyncToken"].as_str().unwrap_or("").to_owned();
-    Ok(())
+    Ok(is_new)
 }
 
 /// Who else is invited and the like is of no use here, so it is not kept.

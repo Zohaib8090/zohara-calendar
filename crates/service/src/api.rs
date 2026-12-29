@@ -683,6 +683,16 @@ impl Manager {
         Ok(())
     }
 
+    async fn hidden_of_account(
+        &self,
+        account: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] bus: &Connection,
+    ) -> Result<Vec<String>> {
+        self.shared.own(bus, &header).await?;
+        self.shared.state().hidden_of_account(account)
+    }
+
     async fn put_account_events(
         &self,
         account: &str,

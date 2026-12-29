@@ -47,12 +47,16 @@ pub struct Window {
     search: gtk::SearchEntry,
     search_bar: gtk::SearchBar,
     warning: adw::Banner,
+    /// Fetches from the connected accounts. Not there without one.
+    refresh: gtk::Button,
     /// Only the newest load may fill the page.
     load: Cell<u64>,
     undo: RefCell<Vec<(u64, String)>>,
     redo: RefCell<Vec<(u64, String)>>,
     last_look: Cell<DateTime>,
 }
+
+const REFRESH: &str = "Refresh from your accounts (F5)";
 
 /// Something to do in the window.
 pub type Act = Box<dyn Fn(&Rc<Window>)>;
@@ -139,6 +143,7 @@ impl Window {
             search: gtk::SearchEntry::builder().placeholder_text("Search events").hexpand(true).build(),
             search_bar: gtk::SearchBar::new(),
             warning: adw::Banner::new("There is more here than can be shown."),
+            refresh: icon_button("view-refresh-symbolic", REFRESH, "win.refresh"),
             load: Cell::new(0),
             undo: RefCell::default(),
             redo: RefCell::default(),
@@ -236,6 +241,7 @@ impl Window {
         find.set_tooltip_text(Some("Search (Ctrl+F)"));
         find.bind_property("active", &self.search_bar, "search-mode-enabled").bidirectional().sync_create().build();
         head.pack_end(&find);
+        head.pack_end(&self.refresh);
         let switch = view_switch();
         head.pack_end(&switch);
         let add = icon_button("list-add-symbolic", "New event (N)", "win.new");
@@ -355,6 +361,7 @@ impl Window {
         act("new", &["<Control>n"], |w| w.new_event());
         act("undo", &["<Control>z"], |w| w.take_back(false));
         act("redo", &["<Control><Shift>z", "<Control>y"], |w| w.take_back(true));
+        act("refresh", &["F5", "<Control>r"], |w| w.fetch());
         act("search", &["<Control>f"], |w| w.find());
         act("sidebar", &["F9"], |w| w.split.set_show_sidebar(!w.split.shows_sidebar()));
         act("go", &["<Control>g"], dialogs::go_to);
@@ -684,6 +691,7 @@ impl Window {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
+        self.refresh.set_visible(self.calendars.borrow().iter().any(|calendar| !calendar.account.is_empty()));
         let mut account = String::new();
         for calendar in self.calendars.borrow().iter() {
             if !calendar.account.is_empty() && calendar.account != account {
@@ -931,6 +939,35 @@ impl Window {
             last.dismiss();
         }
         self.toasts.add_toast(toast);
+    }
+
+    /// Fetches from the accounts now. Pressed again and again, the button says
+    /// so and rests until it can be used again.
+    fn fetch(self: &Rc<Self>) {
+        let action = self.window.lookup_action("refresh").and_downcast::<gio::SimpleAction>();
+        let Some(action) = action.filter(|action| action.is_enabled()) else { return };
+        action.set_enabled(false);
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            match w.service.sync(|api| async move { api.refresh().await }).await {
+                Ok((0, problem)) if !problem.is_empty() => w.tell(&problem),
+                // The settings show by themselves when it was fetched.
+                Ok((0, _)) if w.window.visible_dialog().is_some() => {}
+                Ok((0, _)) => w.tell("Up to date"),
+                Ok((seconds, why)) => {
+                    w.tell(&why);
+                    w.refresh.set_tooltip_text(Some(&why));
+                    let weak = Rc::downgrade(&w);
+                    drop(w);
+                    glib::timeout_future_seconds(seconds.min(60)).await;
+                    if let Some(w) = weak.upgrade() {
+                        w.refresh.set_tooltip_text(Some(REFRESH));
+                    }
+                }
+                Err(error) => w.trouble(&error),
+            }
+            action.set_enabled(true);
+        });
     }
 
     pub fn find(&self) {

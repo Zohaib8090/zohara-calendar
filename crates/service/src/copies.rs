@@ -75,6 +75,11 @@ impl State {
         Ok(after != before)
     }
 
+    pub fn hidden_of_account(&self, account: &str) -> Result<Vec<String>> {
+        let hidden = self.of_account(account)?.into_iter().filter(|calendar| calendar.hidden);
+        Ok(hidden.filter_map(|calendar| Some(calendar.source?.remote)).collect())
+    }
+
     /// Makes the copy of a calendar hold exactly what is in the file.
     pub fn put_account_events(&mut self, account: &str, remote: &str, file: &[u8]) -> Result<u32> {
         let calendars = self.of_account(account)?;
@@ -192,6 +197,8 @@ mod tests {
             (work.color, work.hidden, work.name)
         };
         assert_eq!(look(&state), ("#abcdef".into(), true, "Work".into()));
+        assert_eq!(state.hidden_of_account("1").unwrap(), ["a", "holidays"]);
+        assert!(state.hidden_of_account("2").unwrap().is_empty());
         state.put_account("1", "sara@example.com", &[remote("a", "Job", "#445566")]).unwrap();
         assert_eq!(look(&state), ("#445566".into(), true, "Job".into()));
         assert_eq!(state.calendars().unwrap().iter().filter(|c| !c.account.is_empty()).count(), 1);
